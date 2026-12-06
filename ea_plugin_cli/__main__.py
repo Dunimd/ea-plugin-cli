@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
 # Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
 #
@@ -6,7 +7,7 @@
 # The Encre Agent project belongs to the Dunimd Team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
+# You may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
@@ -20,11 +21,14 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
-"""encre-plugin — the Encre Agent plugin market unified CLI.
+from __future__ import annotations
+
+"""encre-plugin: the Encre Agent plugin-market unified CLI.
 
 Commands:
     init <name>        Scaffold an ea-plugin-* package directory
     sdk [--out DIR]    Materialise the plugin UI SDK package
+    describe           Print the live plugin API surface as JSON
     build [pkg_dir]    Frontend compile + policy-check + wheel/sdist + digests
     verify [pkg_dir]   Isolated install + entry-point smoke test
     publish [pkg_dir]  PyPI upload + registry PR
@@ -35,9 +39,8 @@ it carries the catalog entry with per-artifact sha256 digests so the
 registry CI and the market installer never have to re-hash by hand.
 """
 
-from __future__ import annotations
-
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -51,10 +54,11 @@ from pathlib import Path
 from typing import Any
 
 from .rules import (
-    PACKAGE_PREFIX,
+    ALLOWED_IMPORT_ROOTS,
     RESERVED_PREFIXES,
     VENDOR_TIERS,
     build_catalog_entry,
+    check_import_compliance_tree,
     find_ea_entrypoint,
     merge_catalog,
     normalize_module,
@@ -67,6 +71,19 @@ BUILD_INFO = "ea-build-info.json"
 
 _PROBE = """
 import importlib, json, sys
+from pathlib import Path
+# Two editable distributions (encre-agent and encre-harness) both claim the
+# top-level "encre" name.  The finder that sorts first wins and exposes only
+# its own tree, so the harness half (or the core half) disappears.  When the
+# package lives inside a checkout, prefer the real source trees and drop the
+# editable finders: "encre" then resolves to harness/encre, whose pkgutil
+# namespace hook merges core/encre.
+_here = Path.cwd().resolve()
+for _base in (_here, *_here.parents):
+    if (_base / "harness" / "encre" / "__init__.py").is_file() and (_base / "core" / "encre").is_dir():
+        sys.meta_path[:] = [f for f in sys.meta_path if "editable" not in type(f).__module__.lower()]
+        sys.path[:0] = [str(_base / "harness"), str(_base / "core")]
+        break
 module_name, _, factory = sys.argv[1].partition(":")
 plugin = getattr(importlib.import_module(module_name), factory)()
 print(json.dumps(plugin.manifest.to_dict()))
@@ -74,7 +91,7 @@ print(json.dumps(plugin.manifest.to_dict()))
 
 
 def _fail(msg: str, code: int = 1) -> None:
-    """Print an error message to stderr and exit with the given code."""
+    """Print an error message to stderr and terminate with the given exit code."""
     print(f"error: {msg}", file=sys.stderr)
     raise SystemExit(code)
 
@@ -82,10 +99,10 @@ def _fail(msg: str, code: int = 1) -> None:
 def _host_python() -> str:
     """Resolve the Python interpreter the CLI shells out to for build/verify/publish.
 
-    A PyInstaller-frozen executable is not itself a Python interpreter, so
-    the compiled ``encre-plugin`` binary searches PATH for a real Python
-    >= 3.11.  An unfrozen run (dev environments with editable installs or
-    project venvs) keeps ``sys.executable`` unchanged.
+    A PyInstaller-frozen executable is not itself a Python interpreter, so the
+    compiled ``encre-plugin`` binary searches PATH for a real Python >= 3.11.
+    An unfrozen run (dev environments with editable installs or project venvs)
+    keeps ``sys.executable`` unchanged.
     """
     if not getattr(sys, "frozen", False):
         return sys.executable
@@ -95,16 +112,16 @@ def _host_python() -> str:
         if cand and subprocess.run([cand, "-c", probe], capture_output=True).returncode == 0:
             return cand
     _fail("no Python 3.11+ interpreter found on PATH — the downloaded encre-plugin shells out to a real Python for build/verify/publish")
-    return ""  # unreachable; _fail raises
+    return ""  # unreachable; _fail always raises
 
 
 def _ensure_pytools(py: str, *mods: str) -> None:
     """Install missing PyPA helper modules into the host interpreter on first use.
 
-    The download-and-run promise: nobody pip-installs a toolchain before
-    using the exe, so a missing helper (build / twine) is installed into
-    the host interpreter silently when absent.  ``--user`` is tried first;
-    if refused (inside a venv) it falls back to a plain install.
+    The download-and-run promise means nobody pip-installs a toolchain before
+    using the exe, so a missing helper (build / twine) is installed into the
+    host interpreter silently when absent.  ``--user`` is tried first; if
+    refused (inside a venv) it falls back to a plain install.
     """
     missing = [m for m in mods if subprocess.run([py, "-c", f"import {m}"], capture_output=True).returncode != 0]
     if not missing:
@@ -125,13 +142,133 @@ def _run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = N
     return subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True, check=False, env=env)
 
 
+#: Largest README pinned into a catalog entry or a wheel — the market's About
+#: sheet is a page of prose, not a file dump (matches the ea-cwh index cap).
+_README_MAX_BYTES = 256 * 1024
+
+
+def _read_pkg_readme(pkg_dir: Path) -> str:
+    """Read the package root's README (any casing), size-capped.
+
+    Args:
+        pkg_dir: The plugin package's source directory.
+
+    Returns:
+        The README text, ``""`` when the package ships none or it is oversized —
+        an empty sheet simply means the entry carries no ``readme`` and the
+        market falls back to its quiet note.
+    """
+    try:
+        for entry in sorted(pkg_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            if entry.name.lower() not in ("readme.md", "readme.markdown"):
+                continue
+            if entry.stat().st_size > _README_MAX_BYTES:
+                return ""
+            return entry.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return ""
+
+
+def _pypi_releases(dist: str) -> list[dict[str, Any]]:
+    """Pull the distribution's published version history from PyPI.
+
+    The index must carry every past release so the market can install any of
+    them; PyPI's JSON API is the authoritative record, and each file already
+    ships its sha256 digest there — a pinned old version can then install
+    through the exact same hash-verified path as the newest one.  Offline or
+    unpublished names degrade to an empty list; the caller falls back to
+    whatever the local index still knows.
+
+    Args:
+        dist: The reserved-prefix PyPI distribution name.
+
+    Returns:
+        ``{version, artifacts, published_at}`` records, newest first, capped
+        at 100.
+    """
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"https://pypi.org/pypi/{dist}/json", timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return []
+    releases: list[dict[str, Any]] = []
+    for version, files in (data.get("releases") or {}).items():
+        artifacts = {
+            str(f.get("filename", "")): {
+                "sha256": str((f.get("digests") or {}).get("sha256", "")),
+                "size": int(f.get("size") or 0),
+            }
+            for f in files or []
+            if str(f.get("filename", "")).endswith((".whl", ".gz")) and (f.get("digests") or {}).get("sha256")
+        }
+        if not artifacts:
+            continue
+        uploads = [str(f.get("upload_time_iso_8601") or f.get("upload_time") or "") for f in files or []]
+        releases.append(
+            {
+                "version": str(version),
+                "artifacts": artifacts,
+                "published_at": max(uploads) if uploads else "",
+            }
+        )
+    releases.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+    return releases[:100]
+
+
+def _read_skill_details(pkg_dir: Path, module: str) -> list[dict[str, str]]:
+    """Extract each bundled skill's front-matter name and description.
+
+    The index must introduce an UNINSTALLED plugin exactly as fully as an
+    installed one, so every skill sheet's front matter (``name`` /
+    ``description``) is pinned into the catalog entry — the market can then
+    show the skill's own words before anything is on disk.
+
+    Args:
+        pkg_dir: The plugin package's source directory.
+        module: The importable module directory name inside the package.
+
+    Returns:
+        ``{name, description}`` records for every markdown skill sheet under
+        ``<module>/skills/``.
+    """
+    details: list[dict[str, str]] = []
+    skills_dir = pkg_dir / module / "skills"
+    try:
+        children = sorted(skills_dir.iterdir()) if skills_dir.is_dir() else []
+    except OSError:
+        children = []
+    for child in children:
+        doc = child / "SKILL.md" if child.is_dir() else child
+        if not doc.is_file() or doc.suffix.lower() != ".md":
+            continue
+        try:
+            text = doc.read_text(encoding="utf-8", errors="replace")[:8192]
+        except OSError:
+            continue
+        front: dict[str, str] = {}
+        if text.startswith("---"):
+            for line in text[3:].split("---", 1)[0].splitlines():
+                m = re.match(r"^\s*([A-Za-z_][\w-]*)\s*:\s*(.*)$", line)
+                if m and m.group(1).lower() in ("name", "description"):
+                    front[m.group(1).lower()] = m.group(2).strip().strip("'\"")
+        if not front.get("name"):
+            front["name"] = child.name if child.is_dir() else doc.stem
+        details.append({"name": front["name"], "description": front.get("description", "")})
+    return details
+
+
 def _load_manifest(pkg_dir: Path) -> dict[str, Any]:
     """Run the package's entry-point factory in a subprocess and return its manifest dict.
 
-    The frozen CLI exe has no ``encre`` importable inside it, so the
-    factory is invoked as a subprocess against the host interpreter.
-    The market never imports plugin code this way — it reads the catalog
-    entry baked at build time instead.
+    The frozen CLI exe has no ``encre`` importable inside it, so the factory is
+    invoked as a subprocess against the host interpreter.  The market never
+    imports plugin code this way — it reads the catalog entry baked at build
+    time instead.
     """
     py = read_pyproject(pkg_dir)
     ep = find_ea_entrypoint(py)
@@ -154,6 +291,51 @@ UI_SOURCES = ("ui/src/index.ts", "ui/src/index.tsx", "ui/src/index.js", "ui/src/
 UI_OUTPUT = "ui/plugin.js"
 UI_INLINE_MAX = 512 * 1024
 _UI_ROW_TYPES = {"toggle", "select", "text", "number", "textarea", "color", "button"}
+
+#: Characters a mount anchor may contain: element ids, CSS classes, attribute
+#: selectors and simple combinators.  Anchors are not enumerated by design, so
+#: the gate only rejects values that cannot be a selector at all.
+_ANCHOR_RE = re.compile(r"^[A-Za-z0-9_#.\[\]=\"'^$*:()>+~,\s-]{1,200}$")
+
+#: Fields every manifest must state explicitly (identity, provenance, activation).
+_MANIFEST_REQUIRED = (
+    "name",
+    "version",
+    "description",
+    "icon",
+    "author",
+    "license",
+    "tags",
+    "tier",
+    "engines",
+    "activation",
+    "permissions",
+)
+_PLUGIN_TIERS = {"user", "system-default"}
+_PLUGIN_NAME_RE = re.compile(r"^[^:\\/\x00-\x1f\x7f]{1,128}$")
+_PLUGIN_VERSION_RE = re.compile(r"^\d+[!+.a-zA-Z0-9]*$")
+_DANGER_LEVELS = {"safe", "high", "critical"}
+
+#: Kinds ``permission_set_plugin_resources`` reads as string lists.
+_RESOURCE_LIST_KINDS = {
+    "network",
+    "network_listen",
+    "file_read",
+    "file_write",
+    "process_spawn",
+    "environment",
+    "config_read",
+}
+#: Kinds it reads as booleans.
+_RESOURCE_FLAG_KINDS = {
+    "screen",
+    "memory_read",
+    "memory_write",
+    "session_read",
+    "llm_call",
+    "config_write",
+}
+_CLIPBOARD_VALUES = {"none", "read", "write", "both"}
 
 
 def _sdk_dir() -> Path:
@@ -202,19 +384,22 @@ def _esbuild_cmd(pkg_dir: Path) -> list[str]:
     return []  # unreachable
 
 
-def _validate_ui_contract(source: Path, output: Path) -> dict[str, Any]:
-    """Check plugin UI code against the host's single contract.
+def _validate_ui_text(text: str) -> dict[str, Any]:
+    """Check plugin UI text against the host's single contract.
 
-    Unknown `ea-ui-*` classes, RPC names and slot ids fail the build: shipping
-    a typo produces an unstyled or dead control at runtime, which is exactly
-    the failure this SDK is meant to prevent.
+    Unknown `ea-ui-*` classes, RPC names, slot ids and malformed mount anchors
+    fail the gate: shipping a typo produces an unstyled or dead control at
+    runtime, which is exactly the failure this SDK is meant to prevent.
+
+    The gate is shared: ``build`` runs it over the compiled frontend, and
+    ``verify`` runs the very same function over the assets packed in the wheel,
+    so a hand-edited ``ui/plugin.js`` cannot slip past the build-time check.
     """
     contract = _ui_contract()
     classes = set((contract.get("classes") or {}).keys())
     modules = set(contract.get("modules") or [])
     rpc = set(contract.get("rpc") or [])
     slots = set((contract.get("slots") or {}).values())
-    text = source.read_text(encoding="utf-8", errors="replace") + "\n" + output.read_text(encoding="utf-8", errors="replace")
 
     used_classes = set(re.findall(r"\bea-ui-[a-z0-9-]+", text))
     unknown_classes = sorted(used_classes - classes - modules)
@@ -237,11 +422,30 @@ def _validate_ui_contract(source: Path, output: Path) -> dict[str, Any]:
     unknown_slots = sorted(used_slots - slots)
     if unknown_slots:
         _fail("unknown plugin slot id(s): " + ", ".join(unknown_slots) + "\n  see PLUGIN_SLOTS")
+
+    # Mount anchors are deliberately NOT enumerated (a plugin may anchor on any
+    # element id or CSS selector), so the gate checks syntax only: an empty or
+    # malformed selector can never resolve and would mount nothing at runtime.
+    used_anchors = set(re.findall(r"\banchor\s*:\s*[\"']([^\"']*)[\"']", text))
+    bad_anchors = sorted(anchor for anchor in used_anchors if not _ANCHOR_RE.match(anchor) or not anchor.strip())
+    if bad_anchors:
+        _fail(
+            "invalid plugin UI mount anchor(s): "
+            + ", ".join(repr(anchor) for anchor in bad_anchors)
+            + "\n  anchors are element ids or CSS selectors (1-200 selector characters)"
+        )
     return {
         "classes": sorted(used_classes),
         "rpc": sorted(used_rpc),
         "slots": sorted(used_slots),
+        "anchors": sorted(used_anchors),
     }
+
+
+def _validate_ui_contract(source: Path, output: Path) -> dict[str, Any]:
+    """Run :func:`_validate_ui_text` over a plugin's frontend source and output."""
+    text = source.read_text(encoding="utf-8", errors="replace") + "\n" + output.read_text(encoding="utf-8", errors="replace")
+    return _validate_ui_text(text)
 
 
 def _module_dir(pkg_dir: Path) -> Path:
@@ -381,6 +585,136 @@ def _ui_module_referenced(manifest: dict[str, Any], rel: str) -> bool:
     return False
 
 
+def _validate_manifest(manifest: dict[str, Any]) -> None:
+    """Validate a probed manifest against the host's plugin contract.
+
+    The engine only ever sees the manifest through the fields checked here, so
+    a missing or mistyped declaration is a runtime failure waiting to happen:
+    the permission engine silently denies what it cannot parse, and a manifest
+    without identity fields produces an unusable market entry.
+
+    The permission checks mirror the native consumers — ``resources`` must use
+    the kinds understood by ``permission_set_plugin_resources``, ``ui_permissions``
+    the keys understood by ``permission_set_plugin_ui``, and ``danger_levels``
+    the tool danger vocabulary — so a plugin cannot declare a grant the engine
+    will ignore.
+    """
+    if not isinstance(manifest, dict):
+        _fail("manifest probe did not return a JSON object")
+    missing = [key for key in _MANIFEST_REQUIRED if key not in manifest]
+    if missing:
+        _fail("manifest is missing required field(s): " + ", ".join(missing))
+    name = manifest.get("name")
+    if not isinstance(name, str) or not _PLUGIN_NAME_RE.match(name):
+        _fail(f"manifest name {name!r} is not a valid plugin identity (no ':', '/', '\\\\' or control chars; <=128 chars)")
+    version = manifest.get("version")
+    if not isinstance(version, str) or not _PLUGIN_VERSION_RE.match(version):
+        _fail(f"manifest version {version!r} is not a PEP 440-ish version string")
+    tier = manifest.get("tier")
+    if tier not in _PLUGIN_TIERS:
+        _fail(f"manifest tier {tier!r} must be one of {sorted(_PLUGIN_TIERS)}")
+    for key in ("tags", "permissions", "activation_events", "dependencies"):
+        value = manifest.get(key, [])
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            _fail(f"manifest {key} must be a list of strings")
+    engines = manifest.get("engines", {})
+    if not isinstance(engines, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in engines.items()):
+        _fail("manifest engines must map engine names to version strings")
+    if not isinstance(manifest.get("activation", ""), str) or not manifest.get("activation"):
+        _fail("manifest activation must be a non-empty string")
+    if not isinstance(manifest.get("contributes", {}), dict):
+        _fail("manifest contributes must be an object")
+    _validate_declared_permissions(manifest)
+
+
+def _validate_declared_permissions(manifest: dict[str, Any]) -> None:
+    """Check the permission grants the manifest declares against the engine's vocabulary."""
+    danger = manifest.get("danger_levels", {})
+    if not isinstance(danger, dict) or any(
+        not isinstance(tool, str) or not tool or level not in _DANGER_LEVELS
+        for tool, level in danger.items()
+    ):
+        _fail(f"manifest danger_levels must map tool names to one of {sorted(_DANGER_LEVELS)}")
+    resources = manifest.get("resources", {})
+    if not isinstance(resources, dict):
+        _fail("manifest resources must be an object")
+    for kind, value in resources.items():
+        if kind in _RESOURCE_LIST_KINDS:
+            if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+                _fail(f"manifest resources[{kind}] must be a list of non-empty strings")
+        elif kind in _RESOURCE_FLAG_KINDS:
+            if not isinstance(value, bool):
+                _fail(f"manifest resources[{kind}] must be a boolean")
+        elif kind == "clipboard":
+            if isinstance(value, bool):
+                continue
+            if value not in _CLIPBOARD_VALUES:
+                _fail(f"manifest resources.clipboard must be a boolean or one of {sorted(_CLIPBOARD_VALUES)}")
+        elif kind == "system_info":
+            if isinstance(value, bool):
+                continue
+            if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+                _fail("manifest resources.system_info must be a boolean or a list of non-empty strings")
+        else:
+            _fail(
+                f"manifest resources.{kind} is not a grant the permission engine understands "
+                f"(known kinds: {', '.join(sorted(_RESOURCE_LIST_KINDS | _RESOURCE_FLAG_KINDS | {'clipboard', 'system_info'}))})"
+            )
+    ui_permissions = manifest.get("ui_permissions", {})
+    if not isinstance(ui_permissions, dict):
+        _fail("manifest ui_permissions must be an object")
+    for key, value in ui_permissions.items():
+        if key in {"all", "providers", "tool_meta"}:
+            if not isinstance(value, bool):
+                _fail(f"manifest ui_permissions.{key} must be a boolean")
+        elif key == "contributions":
+            if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+                _fail("manifest ui_permissions.contributions must be a list of contribution kinds")
+        else:
+            _fail(
+                f"manifest ui_permissions.{key} is not a surface the permission engine understands "
+                "(known keys: all, providers, tool_meta, contributions)"
+            )
+
+
+def _verify_wheel_digest(wheel: Path, pkg_dir: Path) -> None:
+    """Fail when *wheel* no longer matches the digest recorded at build time.
+
+    ``dist/ea-build-info.json`` pins the sha256 of every built artifact and is
+    what ``publish`` hands to the registry.  A wheel edited after the build
+    would ship bytes the catalog never described, so the mismatch is fatal.
+    """
+    info = pkg_dir / "dist" / BUILD_INFO
+    if not info.is_file():
+        return
+    try:
+        entry = json.loads(info.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    meta = (entry.get("artifacts") or {}).get(wheel.name)
+    expected = str((meta or {}).get("sha256", "")) if isinstance(meta, dict) else ""
+    if not expected:
+        return
+    if sha256_file(wheel) != expected:
+        _fail(f"{wheel.name} does not match the sha256 recorded in dist/{BUILD_INFO}; rebuild before verifying")
+
+
+def _scan_wheel_ui_contract(wheel: Path) -> None:
+    """Run the plugin UI contract gate over the compiled assets inside *wheel*.
+
+    ``build`` validates the frontend it just compiled; a wheel is what actually
+    ships, and its ``ui/plugin.js`` can be replaced between the two steps.  The
+    scan reads the archive members directly and reuses :func:`_validate_ui_text`,
+    so both stages enforce one contract.
+    """
+    with zipfile.ZipFile(wheel) as zf:
+        for name in zf.namelist():
+            if not name.endswith(("ui/plugin.js", "ui/index.js")):
+                continue
+            _validate_ui_text(zf.read(name).decode("utf-8", errors="replace"))
+
+
+
 def _verify_wheel_ui_assets(wheel: Path, manifest: dict[str, Any]) -> None:
     """Ensure every file-backed UI reference is actually inside the wheel."""
     contributes = manifest.get("contributes") if isinstance(manifest, dict) else None
@@ -403,148 +737,76 @@ def _verify_wheel_ui_assets(wheel: Path, manifest: dict[str, Any]) -> None:
 
 # ── init ──────────────────────────────────────────────────────────────
 
-_PYPROJECT_TMPL = """\
-[build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+def _template_builder() -> Any:
+    """Return ``encre.pluginapi.template`` without requiring a full harness.
 
-[project]
-name = "{dist}"
-version = "0.1.0"
-description = "{title}"
-readme = "README.md"
-requires-python = ">=3.11"
-authors = [{{ name = "Author", email = "author@example.com" }}]
-license = {{ text = "Apache-2.0" }}
-dependencies = ["encre-harness>=0.5.0"]
+    ``encre.pluginapi`` is the canonical generator and no longer reaches the
+    gateway layer, but the CLI must still scaffold in a bare checkout where the
+    harness is not installed, so the dependency-free ``_describe`` module is
+    loaded straight from the source tree as a fallback.
+    """
+    try:
+        from encre.pluginapi import template as build_template
 
-[project.entry-points."ea.plugins"]
-{ep_name} = "{module}.plugin:create_plugin"
-
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["{module}*"]
-
-[tool.setuptools.package-data]
-{module} = ["ui/**/*", "skills/**/*"]
-"""
-
-_PLUGIN_PY = '''"""{title} — Encre Agent plugin."""
-
-from __future__ import annotations
-
-from encre.plugins.types import EncrePlugin, PluginManifest
-
-
-class {cls}Plugin(EncrePlugin):
-    manifest = PluginManifest(
-        name="{name}",
-        version="0.1.0",
-        display_name="{title}",
-        description="{title}",
-        icon="",  # the plugin's own glyph: asset path, lucide name, or emoji
-        author="Author",
-        license="Apache-2.0",
-        tags=["example"],
-        tier="user",
-        min_ea_version="0.5.0",
-        permissions=["tools:register", "ui:register"],
-        provides_tools=[],
-        contributes={{
-            "ui_contributions": [
-                {{"kind": "js_module", "spec": {{"path": "ui/plugin.js"}}}},
-            ]
-        }},
-    )
-
-    def get_tools(self):
-        return []
-
-
-def create_plugin() -> {cls}Plugin:
-    """Entry point factory (ea.plugins)."""
-    return {cls}Plugin()
-'''
-
-_README_TMPL = """\
-# {dist}
-
-Encre Agent plugin `{name}`, built with `encre-plugin`.
-
-- `encre-plugin build` — policy check + wheel/sdist + sha256 digests
-- `encre-plugin verify` — isolated install smoke test
-- `encre-plugin publish` — PyPI upload + registry PR
-
-Frontend assets (if any) must be PREBUILT into `{module}/ui/` before
-publishing; the installer never runs a build step.
-
-- `{module}/ui/src/index.ts` — plugin UI source (SDK vendored beside it)
-- `encre-plugin build` compiles it to `{module}/ui/plugin.js` and validates
-  every `ea-ui-*` class / RPC name against the host contract
-"""
-
-_UI_ENTRY_TMPL = """\
-import {{ definePluginUi }} from "../vendor/encre-plugin-ui-sdk/index.js";
-
-// Runs inside the host's sandboxed worker. `render` replaces this plugin's
-// own root; `actions.send()` reaches the plugin's backend handler.
-definePluginUi({{
-  render: () => `
-    <div class="ea-ui-card" style="padding:12px;max-width:320px">
-      <div class="ea-ui-row">
-        <div class="ea-ui-row-info">
-          <div class="ea-ui-row-title">{title}</div>
-          <div class="ea-ui-row-desc">Rendered by the Encre plugin UI SDK.</div>
-        </div>
-        <span class="ea-ui-switch"><span class="ea-ui-switch-slider"></span></span>
-      </div>
-    </div>`,
-}});
-"""
-
-_UI_README_TMPL = """\
-# {title} UI
-
-`src/index.ts` is compiled by `encre-plugin build` into `../plugin.js`.
-
-- Import controls from `vendor/encre-plugin-ui-sdk/`.
-- Use `ea-ui-*` classes; the SDK contract lists every valid name.
-- Slots: `PLUGIN_SLOTS` (session.row, model.provider-row).
-- Backend calls: `actions.send(kind, action, payload)`.
-- Host capabilities: `call("dialog.confirm", ...)` (worker only for
-  element-scoped RPCs; iframe providers get the safe subset).
-"""
+        return build_template
+    except Exception:
+        candidate = (
+            Path(__file__).resolve().parents[2]
+            / "harness"
+            / "encre"
+            / "pluginapi"
+            / "_describe.py"
+        )
+        if not candidate.is_file():
+            raise
+        spec = importlib.util.spec_from_file_location("_encre_plugin_authoring", candidate)
+        if spec is None or spec.loader is None:
+            raise
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.template
 
 
 def cmd_init(args: argparse.Namespace) -> None:
-    """Scaffold a new ea-plugin-* package directory with pyproject.toml, plugin.py, and README.
+    """Scaffold a complete package from the live ``plugin_api`` template.
 
-    The distribution name is auto-prefixed with ``ea-plugin-`` when the user
-    omits it.  The module name is derived from the distribution name via
-    PEP 508 normalisation.  Templates are string-substituted; no further
-    code generation occurs.
+    The generator is the single source of truth: ``plugin_api`` and this
+    command return byte-identical files.  ``--kind`` selects the package
+    prefix and shape (``ea-plugin-*`` for ``full/backend/ui``, ``ea-tool-*``
+    for ``tool``, ``ea-skill-*`` for ``skill``); an ``ea-`` prefix on the
+    input is stripped so ``init ea-tool-pomodoro --kind tool`` no longer
+    produces ``ea-plugin-ea-tool-pomodoro``.
     """
-    name = args.name
-    dist = name if name.startswith(PACKAGE_PREFIX) else f"{PACKAGE_PREFIX}{name}"
-    module = normalize_module(dist)
+    build_template = _template_builder()
+
+    kind = getattr(args, "kind", "ui")
+    try:
+        package = build_template(args.name, kind)
+    except ValueError as exc:
+        _fail(str(exc))
+        return
+    dist = str(package["dist"])
+    module = str(package["module"])
     root = (Path(args.dir) if args.dir else Path.cwd()) / dist
     if root.exists():
         _fail(f"{root} already exists")
-    title = name.replace("-", " ").strip().capitalize()
-    cls = "".join(part.capitalize() for part in module.replace("_", " ").split() if part.isalnum()) or "Plugin"
-    (root / module).mkdir(parents=True)
-    (root / module / "ui").mkdir()
-    (root / module / "ui" / ".gitkeep").write_text("", encoding="utf-8")
-    (root / module / "ui" / "src").mkdir()
-    (root / module / "ui" / "src" / "index.ts").write_text(_UI_ENTRY_TMPL.format(title=title), encoding="utf-8")
-    (root / module / "ui" / "README.md").write_text(_UI_README_TMPL.format(title=title), encoding="utf-8")
-    vendor = root / module / "ui" / "vendor" / "encre-plugin-ui-sdk"
-    shutil.copytree(_sdk_dir(), vendor)
-    (root / "pyproject.toml").write_text(_PYPROJECT_TMPL.format(dist=dist, title=title, ep_name=name, module=module), encoding="utf-8")
-    (root / module / "__init__.py").write_text(f'"""{dist}."""\n', encoding="utf-8")
-    (root / module / "plugin.py").write_text(_PLUGIN_PY.format(title=title, cls=cls, name=name), encoding="utf-8")
-    (root / "README.md").write_text(_README_TMPL.format(dist=dist, name=name, module=module), encoding="utf-8")
-    print(f"created {dist}/ (module {module}) - edit {module}/plugin.py + {module}/ui/src/index.ts, then run: encre-plugin build {dist}")
+
+    for relative, content in package["files"].items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(content), encoding="utf-8")
+
+    if package.get("needs_sdk"):
+        vendor = root / module / "ui" / "vendor" / "encre-plugin-ui-sdk"
+        vendor.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(_sdk_dir(), vendor)
+
+    print(f"created {dist}/ (module {module}, {kind} template)")
+    for step in package["next_steps"]:
+        print(f"  next: {step}")
+    if kind in ("backend", "full"):
+        print("  guide: ui/panel.html + plugin.py are complete; edit in place")
+
 
 
 # ── sdk ───────────────────────────────────────────────────────────────
@@ -558,8 +820,11 @@ def cmd_sdk(args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     src = _sdk_dir()
     for item in src.iterdir():
-        if item.is_file():
-            shutil.copy2(item, out / item.name)
+        target = out / item.name
+        if item.is_dir():
+            shutil.copytree(item, target)
+        else:
+            shutil.copy2(item, target)
     contract = _ui_contract()
     print(
         f"plugin UI SDK {contract.get('sdk_version', '?')} -> {out}\n"
@@ -568,6 +833,22 @@ def cmd_sdk(args: argparse.Namespace) -> None:
         f"{len(contract.get('rpc') or [])} RPC methods, "
         f"{len(contract.get('slots') or {})} slots"
     )
+
+
+def cmd_describe(args: argparse.Namespace) -> None:
+    """Print the live plugin API surface as JSON (read-only).
+
+    Delegates to :func:`encre.pluginapi.describe`, the same runtime
+    reflection used by the ``plugin_api`` tool and the system prompt, so the
+    CLI never keeps its own copy of the plugin surface.
+    """
+    del args
+    try:
+        from encre.pluginapi import describe
+    except ImportError as exc:
+        _fail(f"encre harness is not importable ({exc}); install it first")
+        return
+    print(json.dumps(describe(), ensure_ascii=False, indent=2))
 
 
 # ── build ─────────────────────────────────────────────────────────────
@@ -618,21 +899,67 @@ def _build_one(pkg_dir: Path, *, allowed_tiers: tuple[str, ...] | None = None, n
             if stale.suffix in {".whl", ".gz"} or stale.name == BUILD_INFO:
                 stale.unlink()
     cmd = [host, "-m", "build", "--outdir", "dist"] + (["--no-isolation"] if no_isolation else [])
-    # PYTHONSAFEPATH: `python -m build` otherwise prepends the package dir to
-    # sys.path, where a repo-level build.py would shadow pypa-build.
-    r = _run(cmd, cwd=pkg_dir, env={**os.environ, "PYTHONSAFEPATH": "1"})
-    if r.returncode != 0:
-        print(f"python -m build failed:\n{r.stdout}\n{r.stderr}", file=sys.stderr)
-        raise SystemExit(1)
-    artifacts = {
-        f.name: {"sha256": sha256_file(f), "size": f.stat().st_size}
-        for f in sorted((pkg_dir / "dist").iterdir())
-        if f.suffix in {".whl", ".gz"} and f.name != BUILD_INFO
-    }
+    # Wheels pack data files only UNDER a package, so the root README.md is
+    # copied into the module directory for the build (and removed afterwards
+    # unless it already lived there) — installed wheel copies can then serve
+    # their own About sheet without asking the central index.
+    find_includes = ((((py.get("tool") or {}).get("setuptools") or {}).get("packages") or {}).get("find") or {}).get("include") or []
+    module = str(find_includes[0]).removesuffix("*") if find_includes else ""
+    module = module or dist.replace("-", "_")
+    module_dir = pkg_dir / module
+    injected_readme = module_dir / "README.md"
+    readme_injected = bool(module) and module_dir.is_dir() and (pkg_dir / "README.md").is_file() and not injected_readme.exists()
+    if readme_injected:
+        shutil.copy2(pkg_dir / "README.md", injected_readme)
+    try:
+        # PYTHONSAFEPATH: `python -m build` otherwise prepends the package dir to
+        # sys.path, where a repo-level build.py would shadow pypa-build.
+        r = _run(cmd, cwd=pkg_dir, env={**os.environ, "PYTHONSAFEPATH": "1"})
+        if r.returncode != 0:
+            print(f"python -m build failed:\n{r.stdout}\n{r.stderr}", file=sys.stderr)
+            raise SystemExit(1)
+        artifacts = {
+            f.name: {"sha256": sha256_file(f), "size": f.stat().st_size}
+            for f in sorted((pkg_dir / "dist").iterdir())
+            if f.suffix in {".whl", ".gz"} and f.name != BUILD_INFO
+        }
+    finally:
+        if readme_injected:
+            injected_readme.unlink(missing_ok=True)
     if not artifacts:
         print("build produced no wheel/sdist", file=sys.stderr)
         raise SystemExit(1)
     entry = build_catalog_entry(manifest, pypi_package=dist, artifacts=artifacts, published_at=_now())
+    # The index pins the plugin's own README so the store can introduce it
+    # before anything is installed.
+    readme_text = _read_pkg_readme(pkg_dir)
+    if readme_text:
+        entry["readme"] = readme_text
+    # MCP servers ride the provides map, the engine's own surface vocabulary,
+    # so the store can show a plugin's connectors before anything is installed.
+    mcp = [str(s.get("name")) for s in (manifest.get("mcp_servers") or []) if isinstance(s, dict) and s.get("name")]
+    if mcp:
+        entry.setdefault("provides", {})["mcp"] = mcp
+    # Version history: PyPI is the authoritative record; when unreachable
+    # (offline rebuild) the locally cached index is the fallback, so a
+    # re-publish can never silently erase the history the registry holds.
+    releases = _pypi_releases(dist)
+    if not releases:
+        try:
+            from ea_cwh import get as catalog_get
+
+            releases = [r for r in ((catalog_get(str(manifest.get("name") or dist)) or {}).get("releases") or []) if isinstance(r, dict)]
+        except Exception:
+            releases = []
+    current = {"version": entry["version"], "artifacts": artifacts, "published_at": entry["published_at"]}
+    releases = [r for r in releases if str(r.get("version")) != entry["version"]]
+    releases.insert(0, current)
+    entry["releases"] = releases[:100]
+    # Skill sheets' own front matter, so an uninstalled plugin introduces
+    # its skills exactly as the installed copy does.
+    details = _read_skill_details(pkg_dir, module)
+    if details:
+        entry["skill_details"] = details
     info = pkg_dir / "dist" / BUILD_INFO
     info.write_text(json.dumps(entry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return entry
@@ -706,17 +1033,54 @@ def cmd_vendor(args: argparse.Namespace) -> None:
 # ── verify ────────────────────────────────────────────────────────────
 
 
+def _scan_wheel_imports(wheel: Path) -> dict[str, list[str]]:
+    """Run the import-compliance scan over every ``.py`` file inside a built wheel.
+
+    The wheel — not the source tree — is what ships, so the gate reads the
+    archive members directly and keys violations by member name.
+
+    Args:
+        wheel: Path to the ``.whl`` built by ``encre-plugin build``.
+
+    Returns:
+        Mapping of archive member name to its import violations; empty when
+        every ``encre.*`` import sits under :data:`ALLOWED_IMPORT_ROOTS`.
+    """
+    sources: dict[str, str] = {}
+    with zipfile.ZipFile(wheel) as zf:
+        for name in zf.namelist():
+            if name.endswith(".py"):
+                sources[name] = zf.read(name).decode("utf-8", errors="replace")
+    return check_import_compliance_tree(sources)
+
+
+def _require_import_compliance(wheel: Path) -> None:
+    """Fail when *wheel* imports an ``encre.*`` module that is not public API."""
+    violations = _scan_wheel_imports(wheel)
+    if violations:
+        detail = "\n".join(f"  {path}: {msg}" for path, msgs in violations.items() for msg in msgs)
+        _fail(
+            "import compliance violations — plugins may only import "
+            f"{', '.join(ALLOWED_IMPORT_ROOTS)} (other encre.* modules are host-internal):\n{detail}"
+        )
+
+
 def cmd_verify(args: argparse.Namespace) -> None:
     """Install the built wheel into an isolated venv and probe the entry-point factory.
 
     The probe venv uses ``--system-site-packages`` so the Encre Agent SDK
-    (not yet on PyPI during the 0.5.x transition) remains visible.  The
-    probe imports the entry-point factory, constructs the plugin, and
-    verifies its manifest has name and version set.
+    (not yet on PyPI during the 0.5.x transition) remains visible.  The probe
+    imports the entry-point factory, constructs the plugin, and validates the
+    probed manifest against the host's plugin contract.
+
+    Gates, in order: manifest schema, declarative UI references, wheel UI
+    assets, the plugin UI contract over the packed frontend, import compliance,
+    isolated install, and the entry-point probe.
     """
     pkg_dir = Path(args.pkg_dir).resolve()
     py = read_pyproject(pkg_dir)
     source_manifest = _load_manifest(pkg_dir)
+    _validate_manifest(source_manifest)
     _validate_ui_references(source_manifest, pkg_dir)
     ep = find_ea_entrypoint(py)
     if ep is None:
@@ -724,7 +1088,10 @@ def cmd_verify(args: argparse.Namespace) -> None:
     wheels = sorted((pkg_dir / "dist").glob("*.whl"))
     if not wheels:
         _fail("no wheel in dist/ — run `encre-plugin build` first")
+    _verify_wheel_digest(wheels[-1], pkg_dir)
     _verify_wheel_ui_assets(wheels[-1], source_manifest)
+    _scan_wheel_ui_contract(wheels[-1])
+    _require_import_compliance(wheels[-1])
     tmp = Path(tempfile.mkdtemp(prefix="ea-verify-"))
     try:
         py_bin = "Scripts/python.exe" if os.name == "nt" else "bin/python"
@@ -811,6 +1178,10 @@ def cmd_publish(args: argparse.Namespace) -> None:
     Reads ``dist/ea-build-info.json`` (produced by ``build``) for the catalog
     entry and artifact list.  ``--dry-run`` prints the payload without acting.
     ``--no-upload`` skips twine and only opens the registry PR.
+
+    Publishing re-runs the manifest, plugin UI contract and import gates on the
+    wheel that is about to be uploaded, so "built once, published later" cannot
+    smuggle a changed artifact past the build-time checks.
     """
     pkg_dir = Path(args.pkg_dir).resolve()
     info_path = pkg_dir / "dist" / BUILD_INFO
@@ -822,6 +1193,16 @@ def cmd_publish(args: argparse.Namespace) -> None:
         print(f"[dry-run] would upload: {dist_files}")
         print(json.dumps(entry, indent=2, ensure_ascii=False))
         return
+    # Build -> validate -> upload.  The shipped wheel is re-gated here instead
+    # of trusting the build step: what a publisher uploads is what every user
+    # installs, so the contract, import and manifest checks must all pass again.
+    wheels = sorted((pkg_dir / "dist").glob("*.whl"))
+    if not wheels:
+        _fail("no wheel in dist/ — run `encre-plugin build` first")
+    _validate_manifest(_load_manifest(pkg_dir))
+    _verify_wheel_digest(wheels[-1], pkg_dir)
+    _scan_wheel_ui_contract(wheels[-1])
+    _require_import_compliance(wheels[-1])
     if args.no_upload:
         print("skipping PyPI upload (--no-upload); registry PR half only")
     else:
@@ -838,10 +1219,10 @@ def cmd_publish(args: argparse.Namespace) -> None:
 def _registry_pr(registry: Path, entry: dict[str, Any]) -> None:
     """Drop the catalog entry into the registry checkout and open a PR via gh CLI.
 
-    The branch is cut from origin/main BEFORE the entry is written, so the
-    PR can only ever carry the single catalogue file — never leftover
-    worktree state.  If ``gh pr create`` fails, the branch is left pushed
-    so the author can open the PR manually.
+    The branch is cut from origin/main BEFORE the entry is written, so the PR
+    can only ever carry the single catalogue file — never leftover worktree
+    state.  If ``gh pr create`` fails, the branch is left pushed so the author
+    can open the PR manually.
     """
     name, version = str(entry["name"]), str(entry["version"])
     branch = f"publish/{name}-{version}"
@@ -882,9 +1263,9 @@ def _registry_pr(registry: Path, entry: dict[str, Any]) -> None:
 def cmd_catalog_regen(args: argparse.Namespace) -> None:
     """Merge all catalog.d/*.json entry files into a single catalog.json document.
 
-    Imports ``validate_catalog`` from the ``ea_cwh`` package.  Refuses to
-    write when validation reports violations.  Sorting by name keeps diffs
-    stable across regenerations.
+    Imports ``validate_catalog`` from the ``ea_cwh`` package.  Refuses to write
+    when validation reports violations.  Sorting by name keeps diffs stable
+    across regenerations.
     """
     from ea_cwh import validate_catalog
 
@@ -932,22 +1313,35 @@ def _now() -> str:
 def main(argv: list[str] | None = None) -> None:
     """Top-level CLI entry point: parse subcommands and dispatch to the matching handler.
 
-    Subcommands are registered via argparse subparsers.  Each handler is
-    a module-level function referenced by a ``set_defaults(fn=...)`` entry.
+    Subcommands are registered via argparse subparsers.  Each handler is a
+    module-level function referenced by a ``set_defaults(fn=...)`` entry.
     When invoked under ``__main__``, ``sys.exit(main())`` is called so
     SystemExit propagates naturally.
     """
     parser = argparse.ArgumentParser(prog="encre-plugin", description="Encre Agent plugin market unified CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("init", help="scaffold an ea-plugin-* package")
+    p = sub.add_parser("init", help="scaffold a complete plugin package")
     p.add_argument("name")
     p.add_argument("--dir", help="parent directory (default: cwd)")
+    p.add_argument(
+        "--kind",
+        choices=["ui", "backend", "full", "tool", "skill"],
+        default="ui",
+        help=(
+            "ui (worker js_module, default), backend (tool/command/WS, no panel), "
+            "full (working backend + sidebar panel), tool (ea-tool-*), "
+            "skill (ea-skill-* with SKILL.md)"
+        ),
+    )
     p.set_defaults(fn=cmd_init)
 
     p = sub.add_parser("sdk", help="materialise the plugin UI SDK package")
     p.add_argument("--out", default="encre-plugin-ui-sdk")
     p.set_defaults(fn=cmd_sdk)
+
+    p = sub.add_parser("describe", help="print the live plugin API surface as JSON (read-only)")
+    p.set_defaults(fn=cmd_describe)
 
     p = sub.add_parser("build", help="policy check + plugin UI compile + wheel/sdist + sha256 digests")
     p.add_argument("pkg_dir", nargs="?", default=".")

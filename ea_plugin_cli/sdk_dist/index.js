@@ -1,5 +1,5 @@
 // sdk/src/contract.ts
-var PLUGIN_SDK_VERSION = "1.0.0";
+var PLUGIN_SDK_VERSION = "0.5.1";
 var PLUGIN_UI_CONTRACT_VERSION = 1;
 var EA_UI_CLASS_MAP = {
   "ea-ui-card": "settings-card",
@@ -73,6 +73,13 @@ var EA_UI_RPC_NAMES = [
   "dialog.confirm",
   "dialog.prompt",
   "dialog.alert",
+  "dialog.progress.open",
+  "dialog.progress.update",
+  "dialog.progress.set-message",
+  "dialog.progress.set-sub-message",
+  "dialog.progress.succeed",
+  "dialog.progress.fail",
+  "dialog.progress.cancel",
   "tooltip.set-model",
   "tooltip.show-at",
   "tooltip.hide",
@@ -127,7 +134,8 @@ var EA_UI_RPC_NAMES = [
   "info-widget.chip",
   "info-widget.card",
   "color-picker.render",
-  "color-picker.bind"
+  "color-picker.bind",
+  "widget.render"
 ];
 var EA_UI_IFRAME_RPC_ALLOWLIST = [
   "dialog.confirm",
@@ -168,11 +176,16 @@ var EA_UI_IFRAME_RPC_ALLOWLIST = [
   "progress.bar",
   "crumbs.render",
   "info-widget.chip",
-  "info-widget.card"
+  "info-widget.card",
+  "widget.render"
 ];
 var PLUGIN_SLOTS = {
   sessionRow: "session.row",
-  modelProviderRow: "model.provider-row"
+  modelProviderRow: "model.provider-row",
+  assistBoard: "assist.board",
+  marketCard: "market.card",
+  marketDetail: "market.detail",
+  chatToolCard: "chat.tool.card"
 };
 var PLUGIN_CONTRIBUTION_KINDS = [
   "theme",
@@ -182,10 +195,19 @@ var PLUGIN_CONTRIBUTION_KINDS = [
   "ui_override",
   "js_module"
 ];
+var PLUGIN_LOCATION_KINDS = [
+  "inline",
+  "section",
+  "tab",
+  "menu-item",
+  "panel"
+];
 
 // sdk/src/index.ts
 var MAX_HTML = 256 * 1024;
 var IFRAME_CALL_TIMEOUT_MS = 15e3;
+var SLOT_IDS = Object.values(PLUGIN_SLOTS);
+var ANCHOR_RE = /^[A-Za-z0-9_#.\[\]="'^$*:()>+~,\s-]{1,200}$/;
 var _seq = 0;
 var _pending = /* @__PURE__ */ new Map();
 var _bridgeInstalled = false;
@@ -256,17 +278,30 @@ function render(html) {
   }
   h.ui.render(safe);
 }
-function setSlot(slot, html) {
+function setSlot(slot, html, opts) {
   if (!slot) throw new Error("Encre plugin SDK: slot id is required");
+  if (!SLOT_IDS.includes(slot)) {
+    throw new Error(`Encre plugin SDK: unknown slot '${slot}' \u2014 see PLUGIN_SLOTS`);
+  }
   const safe = checkHtml(html);
+  if (opts?.anchor !== void 0) {
+    if (typeof opts.anchor !== "string" || !ANCHOR_RE.test(opts.anchor) || !opts.anchor.trim()) {
+      throw new Error(
+        "Encre plugin SDK: anchor must be an element id or CSS selector (1-200 selector characters)"
+      );
+    }
+  }
+  if (opts?.kind !== void 0 && !PLUGIN_LOCATION_KINDS.includes(opts.kind)) {
+    throw new Error(`Encre plugin SDK: unknown location kind '${String(opts.kind)}'`);
+  }
   const worker = workerHost();
   if (worker?.ui?.setSlot) {
-    worker.ui.setSlot(slot, safe);
+    worker.ui.setSlot(slot, safe, opts ?? null);
     return;
   }
   const frame = installIframeBridge();
   if (!frame?.post) throw new Error("Encre plugin SDK: setSlot() needs a worker or iframe bridge");
-  frame.post("ui.setSlot", { slot, html: safe });
+  frame.post("ui.setSlot", opts ? { slot, html: safe, opts } : { slot, html: safe });
 }
 async function call(name, ...args) {
   if (!name) throw new Error("Encre plugin SDK: EA-UI method name is required");
@@ -292,24 +327,71 @@ async function call(name, ...args) {
   });
 }
 var actions = {
-  /** Send a typed action to the owning plugin's backend handler. */
-  send(kind, action, payload, plugin) {
+  /**
+   * Send a typed action to the owning plugin's backend handler.
+   * @param kind The action kind used to route the action.
+   * @param action The action id to be handled by the plugin backend.
+   * @param payload Optional structured payload for the action.
+   * @param plugin Optional plugin id; defaults to the worker's own plugin id when available.
+   * @param requestId Optional correlation id echoed back on the result frame.
+   * @throws When kind or action is empty, or no host bridge is present.
+   */
+  send(kind, action, payload, plugin, requestId) {
     if (!kind || !action) throw new Error("Encre plugin SDK: action kind and id are required");
     const worker = workerHost();
     if (worker?.actions?.send) {
-      worker.actions.send(kind, plugin || worker.plugin || "", action, payload || {});
+      worker.actions.send(kind, plugin || worker.plugin || "", action, payload || {}, requestId);
       return;
     }
     const frame = installIframeBridge();
     if (!frame?.post) throw new Error("Encre plugin SDK: actions.send() needs a worker or iframe bridge");
-    frame.post("action", { kind, action, payload: payload || {} });
+    frame.post("action", { kind, action, payload: payload || {}, ...requestId ? { requestId } : {} });
   }
 };
+var _requests = /* @__PURE__ */ new Map();
+var _requestSeq = 0;
+var _uiResultBound = false;
+var DEFAULT_REQUEST_TIMEOUT_MS = 3e4;
+function deliverUiResult(detail) {
+  const result = detail;
+  if (!result || typeof result.request_id !== "string") return;
+  const pending = _requests.get(result.request_id);
+  if (!pending) return;
+  _requests.delete(result.request_id);
+  clearTimeout(pending.timer);
+  if (result.ok === false) pending.reject(new Error("Encre plugin SDK: plugin action failed"));
+  else pending.resolve(result.data);
+}
+function request(kind, action, payload, opts) {
+  if (!kind || !action) throw new Error("Encre plugin SDK: action kind and id are required");
+  if (!_uiResultBound) {
+    if (!host()) throw new Error("Encre plugin SDK: request() needs a worker or iframe bridge");
+    _uiResultBound = true;
+    on("ui_result", deliverUiResult);
+  }
+  const id = `req-${++_requestSeq}`;
+  const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      _requests.delete(id);
+      reject(new Error(`Encre plugin SDK: '${action}' timed out`));
+    }, timeoutMs);
+    _requests.set(id, { resolve, reject, timer });
+    try {
+      actions.send(kind, action, payload, opts?.plugin, id);
+    } catch (error) {
+      _requests.delete(id);
+      clearTimeout(timer);
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
 function on(eventName, cb) {
   const worker = workerHost();
   if (worker?.on) {
-    worker.on(eventName, cb);
-    return;
+    const off = worker.on(eventName, cb);
+    return typeof off === "function" ? off : () => {
+    };
   }
   const frame = installIframeBridge();
   if (!frame) throw new Error("Encre plugin SDK: on() needs a host bridge");
@@ -319,6 +401,9 @@ function on(eventName, cb) {
     _iframeListeners.set(eventName, set);
   }
   set.add(cb);
+  return () => {
+    set?.delete(cb);
+  };
 }
 function validateContribution(value) {
   if (!value || typeof value !== "object") throw new Error("Encre plugin SDK: contribution must be an object");
@@ -364,6 +449,18 @@ function definePluginUi(definition) {
     on("ui_result", (detail) => definition.onAction?.({ kind: "ui_result", data: detail }));
     on("eaui_event", (detail) => definition.onAction?.({ kind: "eaui_event", data: detail }));
   }
+  if (definition.onDom) {
+    on("dom_event", (detail) => {
+      const event = detail;
+      if (!event || typeof event.action !== "string" || !event.action) return;
+      definition.onDom?.({
+        action: event.action,
+        payload: event.payload && typeof event.payload === "object" ? event.payload : {},
+        value: event.value,
+        tag: typeof event.tag === "string" ? event.tag : "unknown"
+      });
+    });
+  }
   if (typeof definition.render === "function" && isWorkerRuntime()) {
     render(definition.render());
   }
@@ -380,6 +477,7 @@ export {
   EA_UI_MODULE_NAMES,
   EA_UI_RPC_NAMES,
   PLUGIN_CONTRIBUTION_KINDS,
+  PLUGIN_LOCATION_KINDS,
   PLUGIN_SDK_VERSION,
   PLUGIN_SLOTS,
   PLUGIN_UI_CONTRACT_VERSION,
@@ -392,6 +490,7 @@ export {
   isWorkerRuntime,
   on,
   render,
+  request,
   setSlot,
   ui,
   workerHost

@@ -1,5 +1,5 @@
 {
-  "sdk_version": "1.0.0",
+  "sdk_version": "0.5.1",
   "contract_version": 1,
   "classes": {
     "ea-ui-card": "settings-card",
@@ -73,6 +73,13 @@
     "dialog.confirm",
     "dialog.prompt",
     "dialog.alert",
+    "dialog.progress.open",
+    "dialog.progress.update",
+    "dialog.progress.set-message",
+    "dialog.progress.set-sub-message",
+    "dialog.progress.succeed",
+    "dialog.progress.fail",
+    "dialog.progress.cancel",
     "tooltip.set-model",
     "tooltip.show-at",
     "tooltip.hide",
@@ -127,7 +134,8 @@
     "info-widget.chip",
     "info-widget.card",
     "color-picker.render",
-    "color-picker.bind"
+    "color-picker.bind",
+    "widget.render"
   ],
   "iframe_rpc": [
     "dialog.confirm",
@@ -168,11 +176,16 @@
     "progress.bar",
     "crumbs.render",
     "info-widget.chip",
-    "info-widget.card"
+    "info-widget.card",
+    "widget.render"
   ],
   "slots": {
     "sessionRow": "session.row",
-    "modelProviderRow": "model.provider-row"
+    "modelProviderRow": "model.provider-row",
+    "assistBoard": "assist.board",
+    "marketCard": "market.card",
+    "marketDetail": "market.detail",
+    "chatToolCard": "chat.tool.card"
   },
   "contribution_kinds": [
     "theme",

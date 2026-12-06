@@ -24,11 +24,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ea-plugin-cli"
-version = "0.1.0"
+version = "0.5.1"
 description = "Encre Agent plugin market unified CLI — scaffold, build, verify and publish ea-plugin-* packages"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
 authors = [{name = "Dunimd Team", email = "dunimd@outlook.com"}]
 keywords = ["encre", "plugin", "market", "cli", "publish"]
 classifiers = [
@@ -55,13 +55,31 @@ line-length = 140
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "ARG", "RUF"]
+# Mirrors the root lint ignores: every source file opens with the protected
+# copyright/encoding banner (UP009), and bilingual strings intentionally use
+# full-width CJK punctuation (RUF001-003).
+ignore = ["UP009", "RUF001", "RUF002", "RUF003"]
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "E402"]
+# PyInstaller entry: the protected banner + docstring push its single import
+# below the top of file — same pre-existing structure the root config exempts.
+"pyi_entry.py" = ["E402"]
+# SDK doc stub: the ``encoding`` submodule re-export is shadowed by the
+# ``read_text(*, encoding=...)`` parameter further down; the stub keeps the
+# real facade name, so the collision is intentional.
+"ea_plugin_cli/sdk_dist/backend/pluginapi.pyi" = ["F811"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["ea_plugin_cli*"]
 
 [tool.setuptools.package-data]
-ea_plugin_cli = ["sdk_dist/*"]
+# Recursive `**` globs are only honoured by setuptools >= 62.3; enumerate the
+# levels explicitly so the embedded SDK (incl. the backend kit subtree) always
+# ships in both wheel and sdist regardless of the build toolchain version.
+ea_plugin_cli = [
+    "sdk_dist/*",
+    "sdk_dist/backend/*",
+    "sdk_dist/backend/examples/*",
+]

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
 # Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
 #
@@ -6,7 +7,7 @@
 # The Encre Agent project belongs to the Dunimd Team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
+# You may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
@@ -20,14 +21,14 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
+from __future__ import annotations
+
 """Shared publish-time rules for the Encre Agent plugin central repository.
 
 Pure functions over already-parsed data (pyproject dict, manifest dict,
-artifact digests) so both the CLI and the registry-repo CI can import
-this module without ``encre-harness`` or any plugin code being installed.
+artifact digests) so both the CLI and the registry-repo CI can import this
+module without ``encre-harness`` or any plugin code being installed.
 """
-
-from __future__ import annotations
 
 import hashlib
 import re
@@ -36,14 +37,14 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
-#: Community prefix: what ``encre-plugin init`` scaffolds and what authors
-#: are expected to use.
+#: Community prefix: what ``encre-plugin init`` scaffolds and what authors are
+#: expected to use.
 PACKAGE_PREFIX = "ea-plugin-"
 
 #: Reserved PyPI namespaces accepted by the central repository.  ``ea-tool-``
-#: and ``ea-skill-`` are the vendor prefixes the Encre build pipeline
-#: publishes the official packages under — one registry, three namespaces,
-#: same policy gates.
+#: and ``ea-skill-`` are the vendor prefixes the Encre build pipeline publishes
+#: the official packages under — one registry, three namespaces, same policy
+#: gates.
 RESERVED_PREFIXES = ("ea-plugin-", "ea-tool-", "ea-skill-")
 
 #: Only third-party tiers may enter the central repository by default; the
@@ -52,6 +53,55 @@ CENTRAL_TIERS = {"user"}
 VENDOR_TIERS = ("user", "system-default")
 
 _ENTRY_TARGET_RE = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_]\w*$")
+
+#: The only ``encre.*`` import root a plugin may use: the frozen plugin SDK
+#: facade (``encre.pluginapi``, including its lazily-loaded submodules).
+#: Everything else under ``encre.*`` — including ``encre.tools.base`` — is
+#: host-internal and may change without notice.
+ALLOWED_IMPORT_ROOTS = ("encre.pluginapi",)
+
+#: Host-internal module prefixes plugins must never import.  The allow-list
+#: above already rejects them, but naming the offending module explicitly in
+#: the error message makes violations self-explanatory in CLI output.
+FORBIDDEN_INTERNAL_PREFIXES = (
+    "encre.tools.base",
+    "encre.tools._encoding",
+    "encre.tools.runtime",
+    "encre.tools.tool_ui",
+    "encre.backends",
+    "encre.dag",
+    "encre.swarm",
+    "encre.sub_agent",
+    "encre.task",
+    "encre.notebook",
+    "encre.search",
+    "encre.ssrf",
+    "encre.native",
+    "encre.logging_config",
+    "encre.utils",
+    "encre.session",
+    "encre.loop",
+    "encre.contract",
+    "encre.scheduler",
+    "encre.computer",
+    "encre.device",
+    "encre.capabilities",
+    "encre.config",
+    "encre.secure_io",
+    "encre.crypto",
+    "encre.secret_prompt",
+    "encre.setup",
+    "encre.providers",
+    "encre.commands",
+    "encre.tools_config",
+    "encre._subprocess_compat",
+    "encre.gateway",
+)
+
+#: First-line import statements: ``from X import ...`` or ``import X[, Y ...]``.
+#: Multi-line parenthesized ``from`` imports only need the module path judged
+#: on the first line, which this anchored match covers.
+_IMPORT_LINE_RE = re.compile(r"^(?:from\s+([\w.]+)\s+import\b|import\s+(.+?)\s*$)")
 
 
 def normalize_module(name: str) -> str:
@@ -99,8 +149,8 @@ def find_ea_entrypoint(py: dict[str, Any]) -> tuple[str, str] | None:
     package declares no EA entry point.
 
     Multi-entry packages are not supported by the central repository (one
-    catalog entry per distribution); this function returns the first entry
-    and leaves multi-entry validation to ``validate_for_publish``.
+    catalog entry per distribution); this function returns the first entry and
+    leaves multi-entry validation to ``validate_for_publish``.
     """
     group = (py.get("project", {}).get("entry-points") or {}).get("ea.plugins") or {}
     if not group:
@@ -131,8 +181,8 @@ def validate_for_publish(
             the first (multi-plugin wheels).
         allowed_tiers: Tiers permitted into the index; ``None`` means the
             community default (``user`` only).  The vendor pipeline passes
-            :data:`VENDOR_TIERS` so bundled ``system-default`` packages can
-            be published to the same registry.
+            :data:`VENDOR_TIERS` so bundled ``system-default`` packages can be
+            published to the same registry.
 
     Returns:
         List of violation messages; empty means the package may be published.
@@ -156,15 +206,14 @@ def validate_for_publish(
     if not name:
         problems.append("manifest.name is required")
     if ep is not None and name:
-        # Market identity contract: after install the registry keys the plugin
-        # by its entry-point name, and the catalog addresses it by
-        # manifest.name — those must agree or a market install registers under
-        # one name and confirms/updates/uninstalls under another.  Community
-        # scaffold makes them identical (``demo``/``demo``); the official
-        # vendor packages key the entry point by the bare suffix
-        # (``agentmail``) while manifest.name carries the reserved namespace
-        # (``ea-skill-agentmail``), so the ep key may equal the name minus its
-        # leading reserved prefix.
+        # Market identity contract: after install the registry keys the plugin by
+        # its entry-point name, and the catalog addresses it by manifest.name —
+        # those must agree or a market install registers under one name and
+        # confirms/updates/uninstalls under another.  Community scaffold makes
+        # them identical (``demo``/``demo``); the official vendor packages key
+        # the entry point by the bare suffix (``agentmail``) while manifest.name
+        # carries the reserved namespace (``ea-skill-agentmail``), so the ep key
+        # may equal the name minus its leading reserved prefix.
         bare = next((name.removeprefix(p) for p in RESERVED_PREFIXES if name.startswith(p)), name)
         if ep[0] != name and ep[0] != bare:
             problems.append(f"entry-point key {ep[0]!r} must equal manifest.name {name!r} (or its namespace-stripped form {bare!r})")
@@ -188,8 +237,8 @@ def validate_for_publish(
     if not str(manifest.get("min_ea_version", "")).strip() and not manifest.get("engines"):
         problems.append("manifest must declare min_ea_version or engines['encre']")
 
-    # Frontend rule: anything the plugin wants rendered in the desktop must
-    # ship PREBUILT inside the wheel — no build steps at install time.
+    # Frontend rule: anything the plugin wants rendered in the desktop must ship
+    # PREBUILT inside the wheel — no build steps at install time.
     contributes = manifest.get("contributes") or {}
     wants_ui = bool(
         manifest.get("provides_ui") or contributes.get("ui") or contributes.get("ui_contributions") or contributes.get("ui_providers")
@@ -202,6 +251,62 @@ def validate_for_publish(
     return problems
 
 
+def _is_allowed_import(module: str) -> bool:
+    """Return True when *module* resolves to a sanctioned plugin import root."""
+    return any(module == root or module.startswith(root + ".") for root in ALLOWED_IMPORT_ROOTS)
+
+
+def check_import_compliance(source: str) -> list[str]:
+    """Scan Python source for imports outside the sanctioned plugin surface.
+
+    A simple anchored line scan (no third-party dependencies): every
+    ``from X import ...`` / ``import X`` statement whose module path lies under
+    ``encre.*`` must sit under one of :data:`ALLOWED_IMPORT_ROOTS`.  So
+    ``import encre.pluginapi.runtime as x`` is legal while
+    ``from encre import native`` is not; multi-line parenthesized imports only
+    need their first-line module path judged.
+
+    Args:
+        source: The Python source text to scan.
+
+    Returns:
+        Violation messages (line number + offending statement); empty means the
+        source imports only allowed roots or non-``encre`` modules.
+    """
+    problems: list[str] = []
+    for lineno, raw in enumerate(source.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _IMPORT_LINE_RE.match(line)
+        if not m:
+            continue
+        # ``import a.b as x, c`` lists several modules; judge each one.  A
+        # ``from`` import contributes exactly one module path.
+        modules = [m.group(1)] if m.group(1) is not None else [part.split(" as ")[0].strip() for part in m.group(2).split(",")]
+        for mod in modules:
+            if mod != "encre" and not mod.startswith("encre."):
+                continue
+            if _is_allowed_import(mod):
+                continue
+            forbidden = next((p for p in FORBIDDEN_INTERNAL_PREFIXES if mod.startswith(p)), None)
+            reason = f"forbidden internal module {mod!r}" if forbidden else f"not one of the allowed import roots {ALLOWED_IMPORT_ROOTS}"
+            problems.append(f"line {lineno}: {line} ({reason})")
+    return problems
+
+
+def check_import_compliance_tree(sources: dict[str, str]) -> dict[str, list[str]]:
+    """Run :func:`check_import_compliance` over a batch of source files.
+
+    Args:
+        sources: Mapping of file path (or archive member name) to source text.
+
+    Returns:
+        Mapping restricted to files that produced at least one violation.
+    """
+    return {path: problems for path, problems in ((p, check_import_compliance(src)) for p, src in sources.items()) if problems}
+
+
 def build_catalog_entry(
     manifest: dict[str, Any],
     *,
@@ -211,9 +316,9 @@ def build_catalog_entry(
 ) -> dict[str, Any]:
     """Assemble the ea-cwh catalog entry document for one published plugin.
 
-    Extracts the relevant fields from the manifest dict and packages them
-    into the catalog schema format.  The ``provides`` dict is filtered to
-    non-empty lists so the catalog entry stays compact.  The downstream
+    Extracts the relevant fields from the manifest dict and packages them into
+    the catalog schema format.  The ``provides`` dict is filtered to non-empty
+    lists so the catalog entry stays compact.  The downstream
     ``validate_catalog`` in ``ea-cwh`` enforces the full schema before the
     entry reaches the market.
 
@@ -262,8 +367,8 @@ def build_catalog_entry(
 def merge_catalog(entries: list[dict[str, Any]], *, registry_url: str = "https://pypi.org") -> dict[str, Any]:
     """Merge per-plugin entries into a full catalog document.
 
-    Sorting by plugin name keeps regenerated documents diff-stable, so CI
-    diffs show real changes only rather than reordering noise.
+    Sorting by plugin name keeps regenerated documents diff-stable, so CI diffs
+    show real changes only rather than reordering noise.
 
     Args:
         entries: List of individual catalog entry dicts.

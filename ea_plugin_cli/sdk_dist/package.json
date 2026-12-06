@@ -1,6 +1,6 @@
 {
   "name": "@encre/plugin-ui-sdk",
-  "version": "1.0.0",
+  "version": "0.5.1",
   "description": "Unified frontend SDK for Encre Agent plugins (EA-UI classes, components, RPC, slots and contributions)",
   "type": "module",
   "main": "./dist/index.js",
