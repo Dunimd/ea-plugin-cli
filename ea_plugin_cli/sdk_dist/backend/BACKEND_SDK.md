@@ -227,8 +227,13 @@ context.ui_providers.register({
 ```
 
 The renderer mounts each provider into its `mount_point` container inside a
-sandboxed iframe. Inside that iframe the host injects `window.encre`; send
-backend actions with:
+sandboxed iframe. `entry_point` is resolved against the plugin's UI root: the
+`<module>/ui/` directory that `encre-plugin init` scaffolds (the wheel ships it
+as package data), or a top-level `<pkg>/ui/` for packages that keep the bundle
+outside the module. `sidebar` resolves to the reserved plugin slot at the bottom
+of the sidebar (a capped-height panel with its own scroll); `panel` and
+`chat-overlay` resolve to the chat view. Inside that iframe the host injects
+`window.encre`; send backend actions with:
 
 ```js
 window.encre.post("action", {

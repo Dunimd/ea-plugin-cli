@@ -93,7 +93,6 @@ FORBIDDEN_INTERNAL_PREFIXES = (
     "encre.setup",
     "encre.providers",
     "encre.commands",
-    "encre.tools_config",
     "encre._subprocess_compat",
     "encre.gateway",
 )
