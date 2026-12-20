@@ -604,6 +604,9 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     missing = [key for key in _MANIFEST_REQUIRED if key not in manifest]
     if missing:
         _fail("manifest is missing required field(s): " + ", ".join(missing))
+    icon = manifest.get("icon")
+    if not isinstance(icon, str) or not icon.strip():
+        _fail("manifest icon must be a non-empty string (lucide name, emoji or package asset path)")
     name = manifest.get("name")
     if not isinstance(name, str) or not _PLUGIN_NAME_RE.match(name):
         _fail(f"manifest name {name!r} is not a valid plugin identity (no ':', '/', '\\\\' or control chars; <=128 chars)")

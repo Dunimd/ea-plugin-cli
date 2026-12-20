@@ -60,6 +60,63 @@ _ENTRY_TARGET_RE = re.compile(r"^[A-Za-z_][\w.]*:[A-Za-z_]\w*$")
 #: host-internal and may change without notice.
 ALLOWED_IMPORT_ROOTS = ("encre.pluginapi",)
 
+#: Permission tokens a plugin may declare.  These mirror ``SURFACE_PERMISSIONS``
+#: in ``harness/encre/plugins/context.py`` — the runtime gate that decides
+#: whether a registration is allowed — plus the ``*`` wildcard.  A token outside
+#: this set grants nothing at all, so publishing one is always a mistake (the
+#: 256 bundled packages used to ship invented ones such as ``fs:write``).
+PERMISSION_TOKENS = frozenset(
+    {
+        "tools:register",
+        "backends:register",
+        "loop:intercept",
+        "permissions:register",
+        "commands:register",
+        "sub_agents:register",
+        "templates:register",
+        "context:register",
+        "ui:register",
+        "gateways:register",
+        "memory:register",
+        "ws:register",
+        "http:register",
+        "lifecycle:register",
+        "*",
+    }
+)
+
+#: Keys ``manifest.resources`` may use.  The engine is fail-closed: anything a
+#: plugin does not list here is denied, and an unknown key is silently ignored,
+#: so a typo would look like a working grant until the first call fails.
+RESOURCE_KEYS = frozenset(
+    {
+        "network",
+        "network_listen",
+        "file_read",
+        "file_write",
+        "process_spawn",
+        "environment",
+        "clipboard",
+        "screen",
+        "memory_read",
+        "memory_write",
+        "session_read",
+        "llm_call",
+        "config_read",
+        "config_write",
+        "system_info",
+    }
+)
+
+
+def _live_permission_tokens() -> set[str]:
+    """Tokens the installed runtime knows, so a newer engine never gets rejected."""
+    try:
+        from encre.plugins.context import SURFACE_PERMISSIONS
+    except Exception:  # noqa: BLE001 - the CLI also ships as a standalone binary
+        return set()
+    return {str(token) for token in SURFACE_PERMISSIONS.values()}
+
 #: Host-internal module prefixes plugins must never import.  The allow-list
 #: above already rejects them, but naming the offending module explicitly in
 #: the error message makes violations self-explanatory in CLI output.
@@ -170,8 +227,10 @@ def validate_for_publish(
     Validates distribution name prefix, entry-point declaration, entry-point
     target format, entry-point/manifest identity contract, version agreement
     between manifest and pyproject, required metadata fields, tier eligibility,
-    list-type constraints on permissions/tags/dependencies, and the frontend
-    prebuild rule (UI assets must ship prebuilt inside the wheel).
+    list-type constraints on permissions/tags/dependencies, that every declared
+    permission token and ``resources`` key is one the engine actually grants,
+    and the frontend prebuild rule (UI assets must ship prebuilt inside the
+    wheel).
 
     Args:
         py: The parsed ``pyproject.toml`` dict.
@@ -226,6 +285,8 @@ def validate_for_publish(
         problems.append("manifest.author is required for market display")
     if not str(manifest.get("license", "")).strip():
         problems.append("manifest.license is required")
+    if not str(manifest.get("icon", "")).strip():
+        problems.append("manifest.icon is required for market display")
     tier = str(manifest.get("tier", ""))
     if tier not in tiers:
         problems.append(f"manifest.tier {tier!r} not allowed in the central repository (use one of {sorted(tiers)})")
@@ -233,8 +294,27 @@ def validate_for_publish(
         value = manifest.get(key, [])
         if not isinstance(value, list):
             problems.append(f"manifest.{key} must be a list")
-    if not str(manifest.get("min_ea_version", "")).strip() and not manifest.get("engines"):
-        problems.append("manifest must declare min_ea_version or engines['encre']")
+    declared = manifest.get("permissions") or []
+    if isinstance(declared, list):
+        known = PERMISSION_TOKENS | _live_permission_tokens()
+        for token in declared:
+            text = str(token)
+            # ``surface:*`` is accepted by the runtime for any known surface.
+            wildcard_ok = text.endswith(":*") and any(item.startswith(text[:-1]) for item in known if ":" in item)
+            if text not in known and not wildcard_ok:
+                problems.append(
+                    f"manifest.permissions entry {text!r} is not a permission the engine grants "
+                    f"(allowed: {sorted(known)})"
+                )
+    resources = manifest.get("resources", {})
+    if resources and not isinstance(resources, dict):
+        problems.append("manifest.resources must be an object of resource key -> grant")
+    elif isinstance(resources, dict):
+        for key in resources:
+            if key not in RESOURCE_KEYS:
+                problems.append(f"manifest.resources.{key!r} is not a resource the engine grants (allowed: {sorted(RESOURCE_KEYS)})")
+    if not str((manifest.get("engines") or {}).get("encre", "")).strip():
+        problems.append("manifest must declare engines['encre']")
 
     # Frontend rule: anything the plugin wants rendered in the desktop must ship
     # PREBUILT inside the wheel — no build steps at install time.
@@ -356,7 +436,7 @@ def build_catalog_entry(
         "permissions": list(manifest.get("permissions") or []),
         "provides": {k: v for k, v in provides.items() if v},
         "tier": manifest.get("tier", "user"),
-        "min_encre_version": manifest.get("min_ea_version", "") or (manifest.get("engines") or {}).get("encre", ""),
+        "min_encre_version": (manifest.get("engines") or {}).get("encre", ""),
         "artifacts": artifacts,
         "published_at": published_at,
         "yanked": False,

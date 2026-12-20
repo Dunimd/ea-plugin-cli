@@ -82,16 +82,17 @@ class DeepDemoPlugin(EncrePlugin):
         license="Apache-2.0",
         tags=["example", "reference"],
         tier="user",
-        min_ea_version="0.5.1",
+        engines={"encre": ">=0.5.1"},
         permissions=[
             "tools:register",
             "commands:register",
             "ws:register",
             "http:register",
             "lifecycle:register",
-            "fs:read",
-            "fs:write",
         ],
+        # Nothing here: the tool only touches ``context.data_dir``, which is
+        # granted implicitly.  Reaching anything else needs a ``resources``
+        # entry (``file_read``, ``network``, ``process_spawn``, ...).
         provides_tools=["ea_demo_sticky_note"],
         ui_permissions={"tool_meta": True},
     )

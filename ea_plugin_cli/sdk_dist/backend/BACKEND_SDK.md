@@ -48,7 +48,7 @@ Required: `name`, `version`.
 
 Common optional fields: `description`, `display_name`, `icon`, `author`,
 `license`, `tags`, `tier` (`system-default` / `mandatory` / `user` / ...),
-`dependencies`, `min_ea_version`, `engines`, `activation`
+`dependencies`, `engines`, `activation`
 (`eager` / `deferred` / `lazy`), `activation_events`, `permissions`,
 `homepage`, `email`, `repository`, `docs`, `provides_tools`,
 `provides_skills`, `provides_hooks`, `provides_backends`, `provides_context`,
@@ -57,28 +57,64 @@ Common optional fields: `description`, `display_name`, `icon`, `author`,
 `ui_permissions`, `resources`, `resource_limits`, `transport`
 (`local` / `process` / `remote`), `endpoint`, `hidden`.
 
-Required permission tokens match the surface you touch:
+Required permission tokens match the surface you touch. A surface you never
+touch needs no token, and an undeclared surface fails closed for tiers other
+than `mandatory` / `system-default`.
 
 | Surface | Permission |
 |---|---|
 | `context.tools.register` | `tools:register` |
 | `context.backends.register` | `backends:register` |
 | `context.loop.intercept` | `loop:intercept` |
-| `context.events.*` | `events:subscribe` |
 | `context.permissions.register` | `permissions:register` |
 | `context.commands.register` | `commands:register` |
-| `context.sub_agents` / `templates` | `subagents:register` |
-| `context.context_providers` | `context:register` |
+| `context.sub_agents.register` | `sub_agents:register` |
+| `context.templates.register` | `templates:register` |
+| `context.context_providers.register` | `context:register` |
 | `context.ui_providers` / `ui_contributions` | `ui:register` |
-| `context.gateway_adapters` | `gateway:register` |
-| `context.memory_stores` | `memory:register` |
-| `context.ws_handlers` / `context.broadcast` | `ws:register` |
-| `context.http_routes` | `http:register` |
-| `context.lifecycle` | `lifecycle:register` |
-| `context.resources.net_request` | `net:request` |
-| `context.resources.read_file` / `write_file` | `fs:read` / `fs:write` |
+| `context.gateway_adapters.register` | `gateways:register` |
+| `context.memory_stores.register` | `memory:register` |
+| `context.ws_handlers.register` / `context.broadcast` | `ws:register` |
+| `context.http_routes.register` | `http:register` |
+| `context.lifecycle.register` | `lifecycle:register` |
+| `context.services` | `loop:intercept` |
 
-`tier` `mandatory` and `system-default` skip the gate.
+`context.events` is not a registered surface: subscribing to harness events is
+open and needs no token.
+
+The list is the engine's, not a suggestion — `SURFACE_PERMISSIONS` in
+`harness/encre/plugins/context.py` is the single source of truth, and a token
+that is not in it grants nothing.
+
+### Resources (`manifest.resources`)
+
+Permissions gate *registration*. Everything a plugin does to the machine at
+runtime — files, sockets, processes, environment — is gated separately by
+`resources`, and a call outside the grants raises `PermissionError`:
+
+| Key | Value | Covers |
+|---|---|---|
+| `network` | hosts, `*.suffix`, or `*` | `context.resources.fetch` |
+| `network_listen` | `host:port` or `*` | `context.resources.listen` |
+| `file_read` | globs (`**` crosses directories) | `read_text`, direct `open` |
+| `file_write` | globs | `write_text`, direct `open` |
+| `process_spawn` | program stems, `prefix*`, `*` | `spawn`, `subprocess` |
+| `environment` | variable names, `*` | `env`, `os.environ` |
+| `clipboard` | `read` / `write` / `both` | `clipboard_read`, `clipboard_write` |
+| `screen` | `true` | `screenshot` |
+| `memory_read` / `memory_write` | `true` | `memory_read`, `memory_write` |
+| `session_read` | `true` | `session_history` |
+| `llm_call` | `true` | `llm_chat` |
+| `config_read` | key globs | `config_get` |
+| `config_write` | `true` | `config_set` |
+| `system_info` | `true` or key list | `info` |
+
+The plugin's own package directory is always readable and writable; you never
+declare it. Declaring nothing means the plugin can touch nothing outside its
+package.
+
+`tier` `mandatory` (built-in) and `system-default` (bundled) skip the
+registration gate; only third-party tiers are gated.
 
 ## Backend surfaces (`PluginContext`)
 

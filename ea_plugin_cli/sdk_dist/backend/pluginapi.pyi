@@ -41,16 +41,18 @@ from typing import Any
 _UNDO = Callable[[], None]
 
 class PluginSource(Enum):
+    BUNDLED: str
+    MANDATORY: str
     INSTALLED: str
-    BUILTIN: str
-    USER: str
     PROJECT: str
+    USER: str
 
 class PluginState(Enum):
     DISCOVERED: str
     ACTIVATED: str
-    DISABLED: str
     FAILED: str
+    LAZY: str
+    PENDING: str
 
 class PluginManifest:
     """Declarative plugin metadata (``[tool.ea]`` or a class attribute)."""
@@ -66,7 +68,6 @@ class PluginManifest:
     source: PluginSource
     tier: str
     dependencies: list[str]
-    min_ea_version: str
     engines: dict[str, str]
     activation: str
     activation_events: list[str]
@@ -112,7 +113,6 @@ class PluginManifest:
         tags: list[str] | None = ...,
         tier: str = ...,
         dependencies: list[str] | None = ...,
-        min_ea_version: str = ...,
         engines: dict[str, str] | None = ...,
         activation: str = ...,
         activation_events: list[str] | None = ...,
@@ -251,13 +251,91 @@ class _StateApi:
     def snapshot(self) -> dict[str, Any]: ...
 
 class _ResourceApi:
-    def net_request(self, url: str, *, method: str = ..., headers: dict[str, str] | None = ..., body: bytes | str | None = ..., timeout: float = ...) -> Any: ...
-    def read_file(self, path: str, *, encoding: str = ...) -> str: ...
-    def write_file(self, path: str, data: str | bytes) -> None: ...
-    def list_dir(self, path: str) -> list[str]: ...
-    def system_info(self, key: str) -> Any: ...
-    def memory_read(self, key: str, default: Any = ...) -> Any: ...
-    def memory_write(self, key: str, value: Any) -> None: ...
+    """Engine-gated access to everything outside the plugin package.
+
+    Every method calls into the Rust engine, which answers from the manifest's
+    ``resources`` grants.  A call that is not covered raises ``PermissionError``
+    — the grants are binding, not advisory.  The plugin's own package directory
+    is always granted for read and write.
+    """
+
+    async def fetch(
+        self,
+        url: str,
+        *,
+        method: str = ...,
+        headers: dict[str, str] | None = ...,
+        json: Any = ...,
+        timeout: float = ...,
+    ) -> dict[str, Any]:
+        """``network`` grant.  Returns ``{"status", "headers", "text"}``.
+
+        Redirects are not followed: each hop is a new host and must match the
+        grant on its own.
+        """
+
+    def read_text(self, path: str, *, encoding: str = ...) -> str:
+        """``file_read`` grant."""
+
+    def write_text(self, path: str, text: str, *, encoding: str = ...) -> None:
+        """``file_write`` grant."""
+
+    def info(self, key: str) -> str:
+        """``system_info`` grant: platform, machine, python, os, hostname."""
+
+    def check(self, kind: str, target: str) -> bool:
+        """Ask the engine without raising; returns whether the grant allows it."""
+
+    def env(self, name: str) -> str:
+        """``environment`` grant.  Secret-shaped names are always refused."""
+
+    def spawn(self, program: str, *args: str, timeout: float = ...) -> dict[str, Any]:
+        """``process_spawn`` grant.  Returns ``{"code", "stdout", "stderr", "timed_out"}``."""
+
+    async def listen(self, host: str, port: int, handler: Any) -> Any:
+        """``network_listen`` grant."""
+
+    def clipboard_read(self) -> str:
+        """``clipboard`` grant (read)."""
+
+    def clipboard_write(self, text: str) -> None:
+        """``clipboard`` grant (write)."""
+
+    def screenshot(self, monitor: int = ...) -> bytes:
+        """``screen`` grant."""
+
+    def memory_read(self, section: str = ...) -> str:
+        """``memory_read`` grant."""
+
+    def memory_write(self, section: str, content: str) -> None:
+        """``memory_write`` grant."""
+
+    def session_history(self) -> list[dict[str, Any]]:
+        """``session_read`` grant."""
+
+    def config_get(self, key: str) -> Any:
+        """``config_read`` grant (key globs)."""
+
+    def config_set(self, key: str, value: Any) -> None:
+        """``config_write`` grant."""
+
+    def device_permission_allowed(self, category: str) -> bool: ...
+
+    def device_permission_snapshot(self) -> dict[str, Any]: ...
+
+    def plugin_config_get(self, key: str) -> Any:
+        """This plugin's own configuration; always allowed."""
+
+    def plugin_config_set(self, key: str, value: Any) -> None: ...
+
+    async def llm_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int | None = ...,
+        system: str | None = ...,
+    ) -> str:
+        """``llm_call`` grant.  OpenAI-format messages, returns assistant text."""
 
 class PluginContext:
     """Per-plugin API surface handed to ``EncrePlugin.on_activate``."""
@@ -344,6 +422,26 @@ class ToolMetadata:
     name: str
     description: str
     schema: dict[str, Any]
+
+#: ``encre.pluginapi`` re-exports its facade submodules as attributes, resolved
+#: lazily by the package ``__getattr__``.  They are typed loosely here because
+#: the concrete surface differs per submodule; import the names you need with
+#: ``from encre.pluginapi.<submodule> import ...``.
+runtime: Any
+encoding: Any
+tools: Any
+ui: Any
+process: Any
+system: Any
+device: Any
+web: Any
+media: Any
+memory: Any
+native_glob: Any
+orchestration: Any
+git_policy: Any
+plugin_manage: Any
+gateway: Any
 
 def build_context(
     plugin_name: str,

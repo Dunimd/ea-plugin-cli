@@ -72,7 +72,7 @@ Or as a module: pip install ea-plugin-cli   # development: pip install -e cli/
 | 1 | The PyPI distribution name must start with a reserved prefix — `ea-plugin-` (community) or `ea-tool-` / `ea-skill-` (vendor namespaces) |
 | 2 | Must declare `[project.entry-points."ea.plugins"]`; **one wheel carries exactly one plugin** |
 | 3 | Manifest `name/version/description/author/license` must be non-empty, `manifest.version` must match the pyproject version, and `tier` must be `user` (vendor builds may also ship `system-default`) |
-| 4 | Must declare `min_ea_version` or `engines["encre"]` |
+| 4 | Must declare `engines["encre"]` |
 | 5 | Packages that declare UI (`provides_ui` / `contributes.ui*`) must ship it **pre-compiled** under `ui/` and include it as package data — the install side never executes builds. `encre-plugin build` compiles `ui/src/index.*` and rejects unknown `ea-ui-*` classes, RPC methods and slot ids |
 
 <h2 align="center">🔧 Environment Variables</h2>
