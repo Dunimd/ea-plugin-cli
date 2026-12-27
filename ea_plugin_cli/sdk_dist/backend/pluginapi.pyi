@@ -32,8 +32,9 @@ listed in ``BACKEND_SDK.md`` instead of being duplicated here.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from enum import Enum
+from os import PathLike
 from pathlib import Path
 from typing import Any
 
@@ -47,12 +48,17 @@ class PluginSource(Enum):
     PROJECT: str
     USER: str
 
-class PluginState(Enum):
-    DISCOVERED: str
-    ACTIVATED: str
-    FAILED: str
-    LAZY: str
-    PENDING: str
+class PluginKind(Enum):
+    SKILL: str
+    CONNECTOR: str
+    TOOL: str
+    CORE: str
+
+class ConnectorKind(Enum):
+    IM: str
+    MCP: str
+
+def connector_entry(kind: ConnectorKind | str, name: str, **fields: Any) -> dict[str, Any]: ...
 
 class PluginManifest:
     """Declarative plugin metadata (``[tool.ea]`` or a class attribute)."""
@@ -90,14 +96,19 @@ class PluginManifest:
     pkg_dir: str
     provides_context: list[str]
     provides_ui: list[str]
-    provides_gateways: list[str]
     provides_memory: list[str]
-    provides_mcp: list[dict[str, Any]]
+    provides_connectors: list[dict[str, Any]]
     provides_agent: list[dict[str, Any]]
     tools_meta: list[dict[str, Any]]
     danger_levels: dict[str, str]
     resources: dict[str, Any]
     ui_permissions: dict[str, Any]
+    requires_bins: list[str]
+    binaries: list[dict[str, Any]]
+    bootstrap: list[dict[str, Any]]
+    bin_probes: dict[str, Any]
+    env: dict[str, str]
+    auth: dict[str, Any]
     hidden: bool
 
     def __init__(
@@ -135,14 +146,19 @@ class PluginManifest:
         pkg_dir: str = ...,
         provides_context: list[str] | None = ...,
         provides_ui: list[str] | None = ...,
-        provides_gateways: list[str] | None = ...,
         provides_memory: list[str] | None = ...,
-        provides_mcp: list[dict[str, Any]] | None = ...,
+        provides_connectors: list[dict[str, Any]] | None = ...,
         provides_agent: list[dict[str, Any]] | None = ...,
         tools_meta: list[dict[str, Any]] | None = ...,
         danger_levels: dict[str, str] | None = ...,
         resources: dict[str, Any] | None = ...,
         ui_permissions: dict[str, Any] | None = ...,
+        requires_bins: list[str] | None = ...,
+        binaries: list[dict[str, Any]] | None = ...,
+        bootstrap: list[dict[str, Any]] | None = ...,
+        bin_probes: dict[str, Any] | None = ...,
+        env: dict[str, str] | None = ...,
+        auth: dict[str, Any] | None = ...,
         hidden: bool = ...,
     ) -> None: ...
 
@@ -363,11 +379,62 @@ class PluginContext:
     resources: _ResourceApi
     #: Namespaced logger (``encre.plugin.<name>``).
     logger: Any
-    #: Per-plugin writable directory under ``<data>/plugins/<name>``.
+    #: Per-plugin writable directory under ``<data>/plugin_data/<name>``.
     data_dir: Path
 
+    def __init__(
+        self,
+        plugin_name: str,
+        *,
+        undo_sink: Callable[[str, _UNDO], None] | None = ...,
+        manifest: Any = ...,
+        **kwargs: Any,
+    ) -> None: ...
     def record_undo(self, undo: _UNDO) -> _UNDO: ...
     def drain_undos(self) -> list[_UNDO]: ...
+
+class _FsApi:
+    """``encre.pluginapi.fs`` facade — confined filesystem primitives.
+
+    Exact mirror of ``harness/encre/pluginapi/fs.py`` ``_EXPORTS`` (verified
+    by ``test_pluginapi_pyi_parity.py``).  Atomic-write / lock / confine rules
+    match ``encre.capabilities.fs``.
+    """
+
+    FsDenied: type[Exception]
+    def atomic_write(self, path: str | PathLike, data: bytes, *, root: str | PathLike | None = ..., mkdirs: bool = ..., mode: int | None = ...) -> str: ...
+    def confine(self, path: str | PathLike, *, root: str | PathLike | None = ..., roots: Iterable[str | PathLike] | None = ...) -> str: ...
+    def copy_file(self, src: str | PathLike, dst: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
+    def copy_tree(self, src: str | PathLike, dst: str | PathLike, *, dirs_exist_ok: bool = ..., ignore = ..., symlinks: bool = ..., ignore_dangling_symlinks: bool = ..., root: str | PathLike | None = ...) -> str: ...
+    def ensure_private_dir(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
+    def exists(self, path: str | PathLike) -> bool: ...
+    def file_lock(self, path: str | PathLike, *, timeout_seconds: float = ...) -> Iterator[None]: ...
+    def is_writable(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> bool: ...
+    def iter_bytes(self, path: str | PathLike, *, chunk_size: int = ...) -> Iterator[bytes]: ...
+    def list_dir(self, path: str | PathLike) -> list[str]: ...
+    def makedirs(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
+    def move(self, src: str | PathLike, dst: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
+    def open_append(self, path: str | PathLike, *, encoding: str = ..., newline: str | None = ...): ...
+    def read_bytes(self, path: str | PathLike) -> bytes: ...
+    def read_text(self, path: str | PathLike, encoding: str = ...) -> str: ...
+    def remove(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> bool: ...
+    def remove_dir(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> bool: ...
+    def remove_tree(self, path: str | PathLike, *, ignore_errors: bool = ..., root: str | PathLike | None = ...) -> str: ...
+    def rename(self, src: str | PathLike, dst: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
+    def temp_dir(self, prefix: str = ..., *, directory: str | PathLike | None = ...) -> str: ...
+    def temp_file(self, suffix: str = ..., prefix: str = ..., *, mode: str = ..., encoding: str | None = ..., directory: str | PathLike | None = ...): ...
+    def use_roots(self, paths: Iterable[str | PathLike]) -> Iterator[tuple[str, ...]]: ...
+    def writable_roots(self) -> tuple[str, ...]: ...
+    def write_bytes(self, path: str | PathLike, data: bytes, *, root: str | PathLike | None = ..., mkdirs: bool = ..., mode: int | None = ...) -> str: ...
+    def write_exclusive(self, path: str | PathLike, text: str, *, encoding: str = ..., mode: int = ...) -> str: ...
+    def write_text(self, path: str | PathLike, text: str, *, encoding: str = ..., root: str | PathLike | None = ..., mkdirs: bool = ...) -> str: ...
+
+
+#: ``from encre.pluginapi import fs`` — filesystem facade (see _FsApi).
+fs: _FsApi
+
+#: ``from encre.pluginapi import triggers`` — trigger registry / subscriptions.
+triggers: Any
 
 class EncrePlugin:
     """Plugin base class.  Override the hooks you need."""
@@ -388,12 +455,64 @@ class EncrePlugin:
     def on_activate(self, context: PluginContext | None = ...) -> None: ...
     def on_deactivate(self) -> None: ...
 
+class SkillPlugin(EncrePlugin):
+    """Base class for declarative bundled-skill plugins."""
+
+    manifest: PluginManifest
+    name: str
+    display_name: str
+    icon: str
+    description: str
+    category: str
+    requires_bins: list[str]
+    bootstrap: list[dict[str, Any]]
+    bin_probes: dict[str, Any]
+    env: dict[str, str]
+    auth: dict[str, Any]
+    resources: dict[str, Any]
+
+    def __init__(self, manifest: PluginManifest | None = ...) -> None: ...
+    @classmethod
+    def build_manifest(cls) -> PluginManifest: ...
+    def read_skill_frontmatter(self, path: str | Path) -> dict[str, Any]: ...
+    def skill_frontmatters(self) -> list[dict[str, Any]]: ...
+    def register_skills(self, registry: Any) -> list[str]: ...
+    def activate_skills(self, registry: Any) -> list[str]: ...
+    def deactivate_skills(self, registry: Any | None = ...) -> list[str]: ...
+
 class GatewayAdapterSpec:
-    """Declarative IM adapter registration (name, factory, config keys)."""
+    """Declarative IM adapter registration (exact mirror of contracts.gateway)."""
 
     name: str
-    factory: Any
-    config: dict[str, Any]
+    label: str
+    adapter_factory: Callable[[PlatformConfig], Any]
+    check_fn: Callable[[], bool]
+    platform: Platform | str | None
+    validate_config: Callable[[PlatformConfig], bool] | None
+    required_env: list[str]
+    install_hint: str
+    max_message_length: int
+    platform_hint: str
+    emoji: str
+    plugin_name: str
+    ui: dict[str, Any]
+
+    def __init__(
+        self,
+        name: str,
+        label: str,
+        adapter_factory: Callable[[PlatformConfig], Any],
+        check_fn: Callable[[], bool],
+        platform: Platform | str | None = ...,
+        validate_config: Callable[[PlatformConfig], bool] | None = ...,
+        required_env: list[str] = ...,
+        install_hint: str = ...,
+        max_message_length: int = ...,
+        platform_hint: str = ...,
+        emoji: str = ...,
+        plugin_name: str = ...,
+        ui: dict[str, Any] = ...,
+    ) -> None: ...
 
 class Platform(Enum):
     TELEGRAM: str
@@ -403,25 +522,67 @@ class Platform(Enum):
     ...
 
 class PlatformConfig:
-    """Resolved per-platform credentials/options."""
+    """Configuration for one platform adapter (exact mirror of contracts.gateway)."""
 
-    def __init__(self, **kwargs: Any) -> None: ...
-    def get(self, key: str, default: Any = ...) -> Any: ...
+    enabled: bool
+    token: str
+    extra: dict[str, Any]
+    home_channel: Any
+
+    def __init__(
+        self,
+        enabled: bool = ...,
+        token: str = ...,
+        extra: dict[str, Any] = ...,
+        home_channel: Any = ...,
+    ) -> None: ...
 
 class PluginTransport:
     def __init__(self, *args: Any, **kwargs: Any) -> None: ...
 
-class LocalTransport(PluginTransport): ...
-class ProcessTransport(PluginTransport): ...
-class RemoteTransport(PluginTransport): ...
+class LocalTransport(PluginTransport):
+    def __init__(self, plugin: Any) -> None: ...
+class ProcessTransport(PluginTransport):
+    """Out-of-process plugin transport (fail-closed isolation by default)."""
+
+    def __init__(
+        self,
+        factory_target: str,
+        pkg_dir: Path,
+        resource_limits: dict[str, Any] | None = ...,
+        resource_grants: dict[str, Any] | None = ...,
+        plugin_name: str = ...,
+        require_isolation: bool = True,
+        allow_unisolated: bool = False,
+        native_spawn_timeout: float = ...,
+    ) -> None: ...
+class RemoteTransport(PluginTransport):
+    def __init__(
+        self,
+        endpoint: str,
+        plugin_name: str = ...,
+        auth_token: str = ...,
+        timeout_s: float = ...,
+    ) -> None: ...
 
 class RemoteToolProxy:
-    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __init__(self, meta: ToolMetadata, transport: PluginTransport) -> None: ...
 
 class ToolMetadata:
     name: str
     description: str
-    schema: dict[str, Any]
+    input_schema: dict[str, Any]
+    category: str
+    intents: list[str]
+
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        input_schema: dict[str, Any],
+        category: str = ...,
+        intents: list[str] = ...,
+    ) -> None: ...
 
 #: ``encre.pluginapi`` re-exports its facade submodules as attributes, resolved
 #: lazily by the package ``__getattr__``.  They are typed loosely here because
@@ -442,6 +603,25 @@ orchestration: Any
 git_policy: Any
 plugin_manage: Any
 gateway: Any
+ssh: Any
+skills: Any
+
+class EncreTool:
+    """Base tool contract (exact public surface of ``encre.tools.base.EncreTool``)."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    category: str
+    intents: list[str]
+    triggers: list[str]
+    ui: dict[str, Any]
+
+    def execute(self, **kwargs: Any) -> Awaitable[str]: ...
+    def to_openai_format(self) -> dict[str, Any]: ...
+    def to_anthropic_format(self) -> dict[str, Any]: ...
+    def validate_input(self, args: dict[str, Any]) -> str | None: ...
+
 
 def build_context(
     plugin_name: str,
@@ -449,5 +629,58 @@ def build_context(
     undo_sink: Callable[[str, _UNDO], None] | None = ...,
     manifest: Any = ...,
 ) -> PluginContext: ...
-def create_transport(kind: str, **kwargs: Any) -> PluginTransport: ...
-def load_gateway_config(name: str) -> PlatformConfig: ...
+def create_transport(
+    manifest: Any,
+    plugin: Any = ...,
+    pkg_dir: Path | None = ...,
+    mode: str | None = ...,
+) -> PluginTransport: ...
+def load_gateway_config() -> Any: ...
+def build_tool(
+    *,
+    name: str,
+    description: str,
+    input_schema: dict[str, Any],
+    execute: Callable[..., Any],
+    intents: list[str] | None = ...,
+    category: str | None = ...,
+    triggers: list[str] | None = ...,
+    always_available: bool | None = ...,
+    max_result_size_chars: int | None = ...,
+    semantic_type: str | None = ...,
+    cost_level: str | None = ...,
+    retryability: str | None = ...,
+    safe_fallback: str | None = ...,
+    source: str | None = ...,
+    ui: dict[str, Any] | None = ...,
+    is_concurrency_safe: Callable[[dict[str, Any]], bool] | None = ...,
+    is_readonly: bool | Callable[[dict[str, Any]], bool] | None = ...,
+    is_destructive: bool | Callable[[dict[str, Any]], bool] | None = ...,
+    to_openai_format: Callable[..., dict[str, Any]] | None = ...,
+    to_anthropic_format: Callable[..., dict[str, Any]] | None = ...,
+    validate_input: Callable[[dict[str, Any]], str | None] | None = ...,
+    backfill_observable_input: Callable[[dict[str, Any]], dict[str, Any]] | None = ...,
+    should_defer: Callable[[dict[str, Any]], bool] | None = ...,
+    get_effective_path: Callable[[dict[str, Any]], str | None] | None = ...,
+) -> EncreTool: ...
+def dumps(payload: Any, *, indent: int | None = ...) -> str: ...
+def ui_dict(
+    *,
+    icon: str | None = ...,
+    label: str | None = ...,
+    card: str = ...,
+    body: str = ...,
+    hidden: bool = ...,
+    prefix: bool = ...,
+    result: str = ...,
+    keys: tuple[str, ...] | list[str] | None = ...,
+    terminal_labels: dict[str, str] | None = ...,
+    hint: str | None = ...,
+) -> Any: ...
+def describe(registry: Any = ...) -> dict[str, Any]: ...
+def manifest() -> dict[str, Any]: ...
+def seams(registry: Any = ...) -> list[dict[str, Any]]: ...
+def surfaces() -> list[dict[str, Any]]: ...
+def symbol(name: str) -> dict[str, Any] | None: ...
+def template(name: str = ..., kind: str = ...) -> dict[str, Any]: ...
+def ui_contract() -> dict[str, Any]: ...

@@ -38,14 +38,14 @@ from pathlib import Path
 from typing import Any
 
 #: Community prefix: what ``encre-plugin init`` scaffolds and what authors are
-#: expected to use.
+#: expected to use (core plugins apply to the agent base/product/desktop).
 PACKAGE_PREFIX = "ea-plugin-"
 
-#: Reserved PyPI namespaces accepted by the central repository.  ``ea-tool-``
-#: and ``ea-skill-`` are the vendor prefixes the Encre build pipeline publishes
-#: the official packages under — one registry, three namespaces, same policy
-#: gates.
-RESERVED_PREFIXES = ("ea-plugin-", "ea-tool-", "ea-skill-")
+#: Reserved PyPI namespaces accepted by the central repository, mirroring the
+#: canonical four-kind mapping in ``encre.plugins.types``: ``ea-skill-``
+#: (pure skills), ``ea-connector-`` (IM/MCP/sub-agent connectors),
+#: ``ea-tool-`` (agent tools) and ``ea-plugin-`` (core plugins).
+RESERVED_PREFIXES = ("ea-plugin-", "ea-connector-", "ea-tool-", "ea-skill-")
 
 #: Only third-party tiers may enter the central repository by default; the
 #: vendor pipeline widens this to the bundled ``system-default`` tier.
@@ -68,6 +68,7 @@ ALLOWED_IMPORT_ROOTS = ("encre.pluginapi",)
 PERMISSION_TOKENS = frozenset(
     {
         "tools:register",
+        "skills:register",
         "backends:register",
         "loop:intercept",
         "permissions:register",
@@ -75,8 +76,9 @@ PERMISSION_TOKENS = frozenset(
         "sub_agents:register",
         "templates:register",
         "context:register",
+        "connectors:register",
+        "rules:register",
         "ui:register",
-        "gateways:register",
         "memory:register",
         "ws:register",
         "http:register",
@@ -84,6 +86,21 @@ PERMISSION_TOKENS = frozenset(
         "*",
     }
 )
+
+#: Resource keys whose value is a list of strings.
+_LIST_RESOURCE_KEYS = frozenset(
+    {
+        "network",
+        "network_listen",
+        "file_read",
+        "file_write",
+        "process_spawn",
+        "environment",
+        "config_read",
+    }
+)
+#: Resource keys whose value is a boolean.
+_BOOL_RESOURCE_KEYS = frozenset({"screen", "memory_read", "memory_write", "session_read", "llm_call", "config_write"})
 
 #: Keys ``manifest.resources`` may use.  The engine is fail-closed: anything a
 #: plugin does not list here is denied, and an unknown key is silently ignored,
@@ -116,6 +133,7 @@ def _live_permission_tokens() -> set[str]:
     except Exception:  # noqa: BLE001 - the CLI also ships as a standalone binary
         return set()
     return {str(token) for token in SURFACE_PERMISSIONS.values()}
+
 
 #: Host-internal module prefixes plugins must never import.  The allow-list
 #: above already rejects them, but naming the offending module explicitly in
@@ -302,19 +320,138 @@ def validate_for_publish(
             # ``surface:*`` is accepted by the runtime for any known surface.
             wildcard_ok = text.endswith(":*") and any(item.startswith(text[:-1]) for item in known if ":" in item)
             if text not in known and not wildcard_ok:
-                problems.append(
-                    f"manifest.permissions entry {text!r} is not a permission the engine grants "
-                    f"(allowed: {sorted(known)})"
-                )
+                problems.append(f"manifest.permissions entry {text!r} is not a permission the engine grants (allowed: {sorted(known)})")
     resources = manifest.get("resources", {})
     if resources and not isinstance(resources, dict):
         problems.append("manifest.resources must be an object of resource key -> grant")
     elif isinstance(resources, dict):
-        for key in resources:
+        for key, value in resources.items():
             if key not in RESOURCE_KEYS:
                 problems.append(f"manifest.resources.{key!r} is not a resource the engine grants (allowed: {sorted(RESOURCE_KEYS)})")
+                continue
+            if key in _LIST_RESOURCE_KEYS:
+                if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+                    problems.append(f"manifest.resources.{key!r} must be a non-empty list of strings")
+            elif key in _BOOL_RESOURCE_KEYS:
+                if not isinstance(value, bool):
+                    problems.append(f"manifest.resources.{key!r} must be a boolean")
+            elif key == "clipboard":
+                if not (isinstance(value, bool) or value in ("read", "write", "both")):
+                    problems.append("manifest.resources.'clipboard' must be read/write/both/true/false")
+            elif key == "system_info":
+                if not (
+                    isinstance(value, bool) or (isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value))
+                ):
+                    problems.append("manifest.resources.'system_info' must be a boolean or list of strings")
     if not str((manifest.get("engines") or {}).get("encre", "")).strip():
         problems.append("manifest must declare engines['encre']")
+    bin_probes = manifest.get("bin_probes")
+    if bin_probes is not None:
+        if not isinstance(bin_probes, dict):
+            problems.append("manifest.bin_probes must be an object of bin name -> probe spec")
+        else:
+            for bin_name, spec in bin_probes.items():
+                label = f"manifest.bin_probes.{bin_name!r}"
+                if not isinstance(bin_name, str) or not bin_name.strip():
+                    problems.append("manifest.bin_probes keys must be non-empty strings")
+                    continue
+                if isinstance(spec, str):
+                    valid = bool(spec.strip())
+                elif isinstance(spec, list):
+                    valid = bool(spec) and all(isinstance(item, str) and item.strip() for item in spec)
+                elif isinstance(spec, dict):
+                    valid = bool(spec.get("command")) and (
+                        isinstance(spec.get("command"), str)
+                        or (isinstance(spec.get("command"), list) and all(isinstance(item, str) for item in spec.get("command")))
+                    )
+                    if valid and spec.get("pattern") is not None:
+                        try:
+                            re.compile(str(spec.get("pattern")))
+                        except re.error:
+                            problems.append(f"{label}.pattern is not a valid regular expression")
+                            valid = False
+                else:
+                    valid = False
+                if not valid:
+                    problems.append(
+                        f"{label} must be a command string, argv list, or {{'command': ..., 'pattern': ...}}"
+                    )
+    auth = manifest.get("auth")
+    if auth is not None:
+        if not isinstance(auth, dict):
+            problems.append("manifest.auth must be an object")
+        else:
+            if auth.get("kind") is not None and str(auth.get("kind")) not in {"cli", "token", "connector", "mcp"}:
+                problems.append("manifest.auth.kind must be cli, token, connector or mcp")
+            fields = auth.get("fields")
+            if fields is not None:
+                if not isinstance(fields, list):
+                    problems.append("manifest.auth.fields must be a list")
+                else:
+                    seen_keys: set[str] = set()
+                    for idx, field_spec in enumerate(fields):
+                        label = f"manifest.auth.fields[{idx}]"
+                        if not isinstance(field_spec, dict):
+                            problems.append(f"{label} must be an object")
+                            continue
+                        key = str(field_spec.get("key") or "").strip()
+                        if not key:
+                            problems.append(f"{label}.key is required")
+                        elif key in seen_keys:
+                            problems.append(f"{label}.key {key!r} is duplicated")
+                        seen_keys.add(key)
+                        if field_spec.get("type") is not None and str(field_spec.get("type")) not in {"text", "password"}:
+                            problems.append(f"{label}.type must be text or password")
+                        if field_spec.get("env") is not None and not (
+                            isinstance(field_spec.get("env"), str) and field_spec.get("env").strip()
+                        ):
+                            problems.append(f"{label}.env must be a non-empty string")
+            auth_env = auth.get("env")
+            if auth_env is not None and (
+                not isinstance(auth_env, dict)
+                or not all(isinstance(k, str) and k.strip() and isinstance(v, str) for k, v in auth_env.items())
+            ):
+                problems.append("manifest.auth.env must map env var names to string templates")
+            status_spec = auth.get("status")
+            if status_spec is not None:
+                if isinstance(status_spec, dict):
+                    cmd = status_spec.get("command") or status_spec.get("cmd")
+                    ok_cmd = isinstance(cmd, str) and bool(cmd.strip()) or (
+                        isinstance(cmd, list) and bool(cmd) and all(isinstance(item, str) and item.strip() for item in cmd)
+                    )
+                    if not ok_cmd:
+                        problems.append("manifest.auth.status.command must be a command string or argv list")
+                    pattern = status_spec.get("account_pattern")
+                    if pattern is not None:
+                        try:
+                            re.compile(str(pattern))
+                        except re.error:
+                            problems.append("manifest.auth.status.account_pattern is not a valid regular expression")
+                elif not (
+                    isinstance(status_spec, str) and status_spec.strip()
+                    or isinstance(status_spec, list) and bool(status_spec) and all(isinstance(item, str) and item.strip() for item in status_spec)
+                ):
+                    problems.append("manifest.auth.status must be a command string, argv list or object")
+            for step_key in ("apply", "logout"):
+                steps = auth.get(step_key)
+                if steps is None:
+                    continue
+                items = [steps] if isinstance(steps, dict) else steps if isinstance(steps, list) else None
+                if not items or not all(isinstance(step, dict) for step in items):
+                    problems.append(f"manifest.auth.{step_key} must be a step object or list of step objects")
+                    continue
+                for idx, step in enumerate(items):
+                    cmd = step.get("command")
+                    ok_cmd = isinstance(cmd, str) and bool(cmd.strip()) or (
+                        isinstance(cmd, list) and bool(cmd) and all(isinstance(item, str) and item.strip() for item in cmd)
+                    )
+                    if not ok_cmd:
+                        problems.append(f"manifest.auth.{step_key}[{idx}].command must be a command string or argv list")
+            connector = auth.get("connector")
+            if connector is not None and (
+                not isinstance(connector, dict) or not str(connector.get("name") or "").strip()
+            ):
+                problems.append("manifest.auth.connector must be an object with a non-empty name")
 
     # Frontend rule: anything the plugin wants rendered in the desktop must ship
     # PREBUILT inside the wheel — no build steps at install time.
@@ -416,8 +553,13 @@ def build_catalog_entry(
         "backends": list(manifest.get("provides_backends") or []),
         "context": list(manifest.get("provides_context") or []),
         "ui": list(manifest.get("provides_ui") or []),
-        "gateways": list(manifest.get("provides_gateways") or []),
+        "connectors": [
+            {"kind": str(item.get("kind")), "name": str(item.get("name"))}
+            for item in (manifest.get("provides_connectors") or [])
+            if isinstance(item, dict) and item.get("kind") in ("im", "mcp") and item.get("name")
+        ],
         "memory": list(manifest.get("provides_memory") or []),
+        "agents": [str(item.get("name")) for item in (manifest.get("provides_agent") or []) if isinstance(item, dict) and item.get("name")],
     }
     return {
         "name": manifest.get("name", ""),
@@ -426,6 +568,7 @@ def build_catalog_entry(
         "display_name": manifest.get("display_name", ""),
         "description": manifest.get("description", ""),
         "author": manifest.get("author", ""),
+        "co_authors": list(manifest.get("co_authors") or []),
         "icon": manifest.get("icon", ""),
         "license": manifest.get("license", ""),
         "homepage": manifest.get("homepage", ""),

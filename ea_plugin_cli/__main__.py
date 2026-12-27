@@ -30,7 +30,13 @@ Commands:
     sdk [--out DIR]    Materialise the plugin UI SDK package
     describe           Print the live plugin API surface as JSON
     build [pkg_dir]    Frontend compile + policy-check + wheel/sdist + digests
-    verify [pkg_dir]   Isolated install + entry-point smoke test
+    verify [pkg_dir]   Isolated install + entry-point probe + runtime activation
+    sign [pkg_dir]     Ed25519-sign a package or check its signature
+    dev <pkg_dir>      Install a local package into the Encre data dir
+    status [name]      Show installed / discovered plugin state
+    enable|disable <name>  Toggle a plugin in the installed ledger
+    uninstall <name>   Remove a locally installed plugin
+    logs [-n N]        Tail the Encre log
     publish [pkg_dir]  PyPI upload + registry PR
     catalog regen|check  Rebuild or validate catalog.json
 
@@ -88,6 +94,138 @@ module_name, _, factory = sys.argv[1].partition(":")
 plugin = getattr(importlib.import_module(module_name), factory)()
 print(json.dumps(plugin.manifest.to_dict()))
 """
+
+
+def _encre_env(pkg_dir: Path | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build an environment where the host interpreter can import Encre."""
+    env = {**os.environ}
+    parts: list[str] = []
+    if pkg_dir is not None:
+        parts.append(str(pkg_dir))
+    base = (pkg_dir or Path.cwd()).resolve()
+    for cand in (base, *base.parents):
+        if (cand / "harness" / "encre" / "__init__.py").is_file() and (cand / "core" / "encre").is_dir():
+            parts.extend([str(cand / "harness"), str(cand / "core")])
+            break
+    if os.environ.get("PYTHONPATH"):
+        parts.append(os.environ["PYTHONPATH"])
+    if parts:
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(parts))
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_runtime_script(
+    script: str, args: list[str], *, pkg_dir: Path | None = None, extra_env: dict[str, str] | None = None, cwd: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a snippet against the real Encre Python runtime (host interpreter)."""
+    return subprocess.run(
+        [_host_python(), "-c", script, *args],
+        cwd=str(cwd or pkg_dir or Path.cwd()),
+        env=_encre_env(pkg_dir, extra_env),
+        text=True,
+        capture_output=True,
+    )
+
+
+def _default_data_dir(args: argparse.Namespace | None = None) -> Path:
+    explicit = getattr(args, "data_dir", None) if args is not None else None
+    root = explicit or os.environ.get("ENCRE_DATA_DIR") or str(Path.home() / ".dunimd" / "encre")
+    return Path(root).expanduser().resolve()
+
+
+def _ledger_path(data_dir: Path) -> Path:
+    return data_dir / "plugins" / "installed.json"
+
+
+def _read_ledger(data_dir: Path) -> dict[str, dict[str, Any]]:
+    path = _ledger_path(data_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    plugins = raw.get("plugins") if isinstance(raw, dict) else None
+    return plugins if isinstance(plugins, dict) else {}
+
+
+def _write_ledger(data_dir: Path, plugins: dict[str, dict[str, Any]]) -> None:
+    path = _ledger_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"version": 1, "plugins": plugins}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+_SIGN_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from encre.plugins import signing
+
+mode, pkg, key_arg = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+if mode == "check":
+    ok, reason = signing.verify_package_signature(pkg, signing.load_trusted_keys())
+    print(json.dumps({"ok": ok, "reason": reason, "digest": signing.package_digest(pkg)}))
+    raise SystemExit(0 if ok else 2)
+key_path = Path(key_arg).expanduser()
+if not key_path.is_file():
+    raise SystemExit(f"signing key not found: {key_path} (pass --key or --create-key)")
+key_id, pem, _pub = signing.load_or_create_private_key(key_path)
+payload = signing.sign_package(pkg, pem, key_id)
+print(json.dumps({"ok": True, "key_id": payload["key_id"], "digest": payload["digest"], "sidecar": str(pkg / signing.SIGNATURE_FILENAME)}))
+"""
+
+_RUNTIME_PROBE = r"""
+import importlib, json, sys
+from pathlib import Path
+
+pkg = Path(sys.argv[1]).resolve()
+module_name, _, factory = sys.argv[2].partition(":")
+sys.path.insert(0, str(pkg))
+plugin = getattr(importlib.import_module(module_name), factory)()
+manifest = plugin.manifest
+manifest.pkg_dir = str(pkg)
+name = manifest.name
+from encre.plugins.registry import PluginRegistry
+reg = PluginRegistry()
+reg.register(plugin)
+ok = bool(reg.activate(name, host=reg.default_host_dict()))
+state = reg._states.get(name)
+reason = reg._failed.get(name, "") if not ok else ""
+if ok:
+    try:
+        reg.deactivate(name)
+    except Exception:
+        pass
+print(json.dumps({"ok": ok, "name": name, "state": getattr(state, "value", str(state)), "reason": reason}, ensure_ascii=False))
+raise SystemExit(0 if ok else 3)
+"""
+
+
+def _sign_pkg(pkg_dir: Path, *, key: str | None = None, create_key: bool = False, check: bool = False) -> dict[str, Any]:
+    key_path = Path(key).expanduser() if key else Path.home() / ".encre" / "signing" / "ea-plugin-ed25519.pem"
+    if create_key and not key_path.is_file():
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        r = _run_runtime_script(
+            "import sys\nfrom pathlib import Path\nfrom encre.plugins import signing\nprint(signing.load_or_create_private_key(Path(sys.argv[1]))[0])",
+            [str(key_path)],
+            pkg_dir=pkg_dir,
+        )
+        if r.returncode != 0:
+            _fail(f"failed to create signing key {key_path}:\n{r.stderr}")
+    mode = "check" if check else "sign"
+    r = _run_runtime_script(_SIGN_SCRIPT, [mode, str(pkg_dir), str(key_path)], pkg_dir=pkg_dir)
+    if r.returncode != 0:
+        try:
+            payload = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+        except Exception:
+            payload = {}
+        reason = payload.get("reason") or r.stderr.strip() or r.stdout.strip() or "signature check failed"
+        _fail(reason)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        _fail(f"unexpected signing output: {r.stdout!r}")
 
 
 def _fail(msg: str, code: int = 1) -> None:
@@ -627,6 +765,28 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
         _fail("manifest activation must be a non-empty string")
     if not isinstance(manifest.get("contributes", {}), dict):
         _fail("manifest contributes must be an object")
+    transport = manifest.get("transport", "local")
+    if transport not in {"local", "remote", "stdio", "http", "websocket"}:
+        _fail("manifest transport must be one of local/remote/stdio/http/websocket")
+    for key in ("allow_local", "require_isolation", "allow_unisolated", "hidden"):
+        if key in manifest and not isinstance(manifest.get(key), bool):
+            _fail(f"manifest {key} must be a boolean")
+    if not isinstance(manifest.get("endpoint", ""), str):
+        _fail("manifest endpoint must be a string")
+    limits = manifest.get("resource_limits", {})
+    if not isinstance(limits, dict):
+        _fail("manifest resource_limits must be an object")
+    for key in ("provides_connectors", "provides_agent", "provides_hooks", "tools_meta"):
+        value = manifest.get(key, [])
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            _fail(f"manifest {key} must be a list of objects")
+    for entry in manifest.get("provides_connectors", []):
+        if entry.get("kind") not in ("im", "mcp") or not str(entry.get("name") or "").strip():
+            _fail("manifest provides_connectors entries require kind ('im' or 'mcp') and a non-empty name")
+    for key in ("provides_tools", "provides_skills", "provides_backends", "provides_context", "provides_ui", "provides_memory"):
+        value = manifest.get(key, [])
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            _fail(f"manifest {key} must be a list of strings")
     _validate_declared_permissions(manifest)
 
 
@@ -634,8 +794,7 @@ def _validate_declared_permissions(manifest: dict[str, Any]) -> None:
     """Check the permission grants the manifest declares against the engine's vocabulary."""
     danger = manifest.get("danger_levels", {})
     if not isinstance(danger, dict) or any(
-        not isinstance(tool, str) or not tool or level not in _DANGER_LEVELS
-        for tool, level in danger.items()
+        not isinstance(tool, str) or not tool or level not in _DANGER_LEVELS for tool, level in danger.items()
     ):
         _fail(f"manifest danger_levels must map tool names to one of {sorted(_DANGER_LEVELS)}")
     resources = manifest.get("resources", {})
@@ -717,7 +876,6 @@ def _scan_wheel_ui_contract(wheel: Path) -> None:
             _validate_ui_text(zf.read(name).decode("utf-8", errors="replace"))
 
 
-
 def _verify_wheel_ui_assets(wheel: Path, manifest: dict[str, Any]) -> None:
     """Ensure every file-backed UI reference is actually inside the wheel."""
     contributes = manifest.get("contributes") if isinstance(manifest, dict) else None
@@ -740,6 +898,7 @@ def _verify_wheel_ui_assets(wheel: Path, manifest: dict[str, Any]) -> None:
 
 # ── init ──────────────────────────────────────────────────────────────
 
+
 def _template_builder() -> Any:
     """Return ``encre.pluginapi.template`` without requiring a full harness.
 
@@ -753,13 +912,7 @@ def _template_builder() -> Any:
 
         return build_template
     except Exception:
-        candidate = (
-            Path(__file__).resolve().parents[2]
-            / "harness"
-            / "encre"
-            / "pluginapi"
-            / "_describe.py"
-        )
+        candidate = Path(__file__).resolve().parents[2] / "harness" / "encre" / "pluginapi" / "_describe.py"
         if not candidate.is_file():
             raise
         spec = importlib.util.spec_from_file_location("_encre_plugin_authoring", candidate)
@@ -809,7 +962,6 @@ def cmd_init(args: argparse.Namespace) -> None:
         print(f"  next: {step}")
     if kind in ("backend", "full"):
         print("  guide: ui/panel.html + plugin.py are complete; edit in place")
-
 
 
 # ── sdk ───────────────────────────────────────────────────────────────
@@ -880,6 +1032,8 @@ def _build_one(pkg_dir: Path, *, allowed_tiers: tuple[str, ...] | None = None, n
     # and the wheel must contain the compiled asset (installs never build).
     frontend = _build_frontend(pkg_dir)
     _validate_ui_references(manifest, pkg_dir)
+    if (pkg_dir / "encre-plugin.sig").is_file():
+        _sign_pkg(pkg_dir, check=True)
     if frontend and not _ui_module_referenced(manifest, UI_OUTPUT):
         _fail(
             f"compiled {UI_OUTPUT} is not referenced by the manifest; declare "
@@ -938,11 +1092,6 @@ def _build_one(pkg_dir: Path, *, allowed_tiers: tuple[str, ...] | None = None, n
     readme_text = _read_pkg_readme(pkg_dir)
     if readme_text:
         entry["readme"] = readme_text
-    # MCP servers ride the provides map, the engine's own surface vocabulary,
-    # so the store can show a plugin's connectors before anything is installed.
-    mcp = [str(s.get("name")) for s in (manifest.get("mcp_servers") or []) if isinstance(s, dict) and s.get("name")]
-    if mcp:
-        entry.setdefault("provides", {})["mcp"] = mcp
     # Version history: PyPI is the authoritative record; when unreachable
     # (offline rebuild) the locally cached index is the fallback, so a
     # re-publish can never silently erase the history the registry holds.
@@ -970,8 +1119,163 @@ def _build_one(pkg_dir: Path, *, allowed_tiers: tuple[str, ...] | None = None, n
 
 def cmd_build(args: argparse.Namespace) -> None:
     """Build a single package: policy-check, produce wheel/sdist, write build-info JSON."""
-    entry = _build_one(Path(args.pkg_dir).resolve())
+    pkg_dir = Path(args.pkg_dir).resolve()
+    entry = _build_one(pkg_dir)
+    if getattr(args, "sign", False):
+        payload = _sign_pkg(pkg_dir, key=getattr(args, "key", None), create_key=getattr(args, "create_key", False))
+        print(f"signed: key_id={payload.get('key_id')} digest={str(payload.get('digest', ''))[:16]}")
     print(f"built {len(entry['artifacts'])} artifact(s); catalog entry -> dist/{BUILD_INFO}")
+
+
+def cmd_sign(args: argparse.Namespace) -> None:
+    """Sign a package directory or verify its existing encre-plugin.sig."""
+    pkg_dir = Path(args.pkg_dir).resolve()
+    payload = _sign_pkg(
+        pkg_dir,
+        key=args.key,
+        create_key=args.create_key,
+        check=args.check,
+    )
+    if args.check:
+        print(f"signature ok: digest={payload.get('digest', '')}")
+    else:
+        print(f"signed {pkg_dir.name}: key_id={payload.get('key_id')} digest={payload.get('digest', '')}")
+
+
+def _copy_package_tree(src: Path, dst: Path) -> None:
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "dist", "*.egg-info", ".git")
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst, ignore=ignore, copy_function=shutil.copy2)
+
+
+def cmd_dev(args: argparse.Namespace) -> None:
+    """Install/link a local package into the real Encre data directory."""
+    pkg_dir = Path(args.pkg_dir).resolve()
+    manifest = _load_manifest(pkg_dir)
+    _validate_manifest(manifest)
+    if (pkg_dir / "encre-plugin.sig").is_file():
+        _sign_pkg(pkg_dir, check=True)
+    name = str(manifest.get("name") or "")
+    if not name:
+        _fail("manifest.name is required")
+    data_dir = _default_data_dir(args)
+    plugins_dir = data_dir / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    target = plugins_dir / name
+    if args.link:
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        try:
+            os.symlink(pkg_dir, target, target_is_directory=True)
+        except OSError as exc:
+            _fail(f"cannot create symlink {target}: {exc}; rerun without --link to copy instead")
+    else:
+        _copy_package_tree(pkg_dir, target)
+    ledger = _read_ledger(data_dir)
+    prev = ledger.get(name) if isinstance(ledger.get(name), dict) else {}
+    ledger[name] = {
+        **prev,
+        "version": str(manifest.get("version") or ""),
+        "source": "user",
+        "installed_at": prev.get("installed_at") or __import__("time").strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "enabled": prev.get("enabled", True),
+        "pkg_dir": str(target),
+    }
+    _write_ledger(data_dir, ledger)
+    print(f"installed {name} v{manifest.get('version', '')} -> {target}")
+    print("discovery auto-activates by default; if Encre is already running use Hot Reload or restart it")
+
+
+def cmd_uninstall(args: argparse.Namespace) -> None:
+    """Remove a locally installed plugin directory and its ledger record."""
+    data_dir = _default_data_dir(args)
+    plugins_dir = (data_dir / "plugins").resolve()
+    ledger = _read_ledger(data_dir)
+    name = args.name
+    record = ledger.get(name) if isinstance(ledger.get(name), dict) else {}
+    target = Path(str(record.get("pkg_dir") or (plugins_dir / name))).resolve()
+    if not str(target).startswith(str(plugins_dir) + os.sep):
+        _fail(f"refusing to remove path outside {plugins_dir}: {target}")
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+    if name in ledger:
+        ledger.pop(name, None)
+        _write_ledger(data_dir, ledger)
+    else:
+        _fail(f"plugin {name!r} is not in the installed ledger ({_ledger_path(data_dir)})")
+    print(f"uninstalled {name}")
+
+
+def cmd_set_enabled(args: argparse.Namespace, enabled: bool) -> None:
+    """Toggle a plugin's persisted enabled flag in the installed ledger."""
+    data_dir = _default_data_dir(args)
+    ledger = _read_ledger(data_dir)
+    name = args.name
+    rec = ledger.get(name)
+    if not isinstance(rec, dict):
+        target = data_dir / "plugins" / name
+        if not target.is_dir():
+            _fail(f"plugin {name!r} is not installed under {data_dir / 'plugins'}")
+        rec = {"version": "", "source": "user", "enabled": True, "pkg_dir": str(target)}
+    rec["enabled"] = bool(enabled)
+    ledger[name] = rec
+    _write_ledger(data_dir, ledger)
+    verb = "enabled" if enabled else "disabled"
+    print(f"{verb} {name} in ledger; restart or hot-reload Encre to apply live")
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    """Show installed ledger and last discovered snapshot for a plugin."""
+    data_dir = _default_data_dir(args)
+    ledger = _read_ledger(data_dir)
+    cache_path = data_dir / "plugins" / "state" / "cache.json"
+    states: dict[str, Any] = {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        for entry in raw.get("plugins") or []:
+            if isinstance(entry, dict) and entry.get("name"):
+                states[str(entry["name"])] = entry
+    except (OSError, json.JSONDecodeError):
+        pass
+    names = [args.name] if args.name else sorted(set(ledger) | set(states))
+    rows = []
+    for name in names:
+        rec = ledger.get(name) if isinstance(ledger.get(name), dict) else {}
+        st = states.get(name) if isinstance(states.get(name), dict) else {}
+        rows.append(
+            {
+                "name": name,
+                "installed": bool(rec),
+                "enabled": rec.get("enabled", True) if rec else None,
+                "version": rec.get("version") or st.get("version", ""),
+                "state": st.get("state", "unknown"),
+                "failed_reason": st.get("failed_reason") or st.get("error") or "",
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        if not rows:
+            print("no plugins installed or discovered")
+            return
+        for row in rows:
+            print(f"{row['name']}  installed={row['installed']} enabled={row['enabled']} state={row['state']} version={row['version']}")
+
+
+def cmd_logs(args: argparse.Namespace) -> None:
+    """Tail the Encre runtime log from the active data directory."""
+    data_dir = _default_data_dir(args)
+    log_path = data_dir / "encre.log"
+    if not log_path.is_file():
+        _fail(f"log not found: {log_path}")
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    print("\n".join(lines[-max(1, int(args.lines)) :]))
 
 
 # ── vendor (batch build the official packages) ────────────────────────
@@ -1095,6 +1399,12 @@ def cmd_verify(args: argparse.Namespace) -> None:
     _verify_wheel_ui_assets(wheels[-1], source_manifest)
     _scan_wheel_ui_contract(wheels[-1])
     _require_import_compliance(wheels[-1])
+    sig = pkg_dir / "encre-plugin.sig"
+    if sig.is_file():
+        signed = _sign_pkg(pkg_dir, check=True)
+        print(f"signature ok: key_id={signed.get('key_id', '')} digest={str(signed.get('digest', ''))[:16]}")
+    else:
+        print("note: package is unsigned (no encre-plugin.sig); runtime will fall back to first-run digest pinning")
     tmp = Path(tempfile.mkdtemp(prefix="ea-verify-"))
     try:
         py_bin = "Scripts/python.exe" if os.name == "nt" else "bin/python"
@@ -1123,7 +1433,25 @@ def cmd_verify(args: argparse.Namespace) -> None:
         manifest = json.loads(r.stdout)
         if not manifest.get("name") or not manifest.get("version"):
             _fail("probe manifest is missing name/version")
-        print(f"verify ok: {manifest.get('name')} v{manifest.get('version')} imports and declares a valid manifest")
+        _validate_manifest(manifest)
+        # Runtime-equivalent activation through the real Encre registry
+        # (manifest, integrity/signature, SDK guard, on_activate lifecycle).
+        rt = _run_runtime_script(_RUNTIME_PROBE, [str(pkg_dir), ep[1]], pkg_dir=pkg_dir, cwd=tmp)
+        if rt.returncode != 0:
+            detail = rt.stderr.strip() or rt.stdout.strip()
+            try:
+                payload = json.loads(rt.stdout.strip().splitlines()[-1])
+                detail = payload.get("reason") or detail
+            except Exception:
+                payload = {}
+            if "No module named 'encre'" in rt.stderr or "ModuleNotFoundError" in rt.stderr:
+                _fail(
+                    "runtime activation probe needs the Encre runtime on the host "
+                    "interpreter (PYTHONPATH to harness/ and core/ in a checkout)\n"
+                    f"  {detail}"
+                )
+            _fail(f"runtime activation probe failed: {detail}")
+        print(f"verify ok: {manifest.get('name')} v{manifest.get('version')} imports, activates and declares a valid manifest")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1206,6 +1534,8 @@ def cmd_publish(args: argparse.Namespace) -> None:
     _verify_wheel_digest(wheels[-1], pkg_dir)
     _scan_wheel_ui_contract(wheels[-1])
     _require_import_compliance(wheels[-1])
+    if (pkg_dir / "encre-plugin.sig").is_file():
+        _sign_pkg(pkg_dir, check=True)
     if args.no_upload:
         print("skipping PyPI upload (--no-upload); registry PR half only")
     else:
@@ -1252,7 +1582,11 @@ def _registry_pr(registry: Path, entry: dict[str, Any]) -> None:
         f"CI verifies the merged catalog schema and every artifact digest "
         f"against PyPI before this may merge."
     )
-    r = _run(["gh", "pr", "create", "--fill", "--title", f"catalog: {name} {version}", "--body", body, "--head", branch], cwd=registry)
+    try:
+        r = _run(["gh", "pr", "create", "--fill", "--title", f"catalog: {name} {version}", "--body", body, "--head", branch], cwd=registry)
+    except FileNotFoundError:
+        print("warning: gh CLI not found; branch pushed — open the PR manually", file=sys.stderr)
+        return
     if r.returncode != 0:
         print(f"warning: gh pr create failed:\n{r.stderr}", file=sys.stderr)
         print(f"branch `{branch}` pushed — open the PR manually", file=sys.stderr)
@@ -1348,7 +1682,49 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("build", help="policy check + plugin UI compile + wheel/sdist + sha256 digests")
     p.add_argument("pkg_dir", nargs="?", default=".")
+    p.add_argument("--sign", action="store_true", help="also sign the package after building")
+    p.add_argument("--key", help="Ed25519 private key PEM for --sign (default: ~/.encre/signing/ea-plugin-ed25519.pem)")
+    p.add_argument("--create-key", action="store_true", help="create the signing key if it does not exist")
     p.set_defaults(fn=cmd_build)
+
+    p = sub.add_parser("sign", help="Ed25519-sign a plugin package or check its signature")
+    p.add_argument("pkg_dir", nargs="?", default=".")
+    p.add_argument("--key", help="private key PEM (default: ~/.encre/signing/ea-plugin-ed25519.pem)")
+    p.add_argument("--create-key", action="store_true", help="create the private key if missing")
+    p.add_argument("--check", action="store_true", help="verify the existing sidecar against trusted keys")
+    p.set_defaults(fn=cmd_sign)
+
+    for _cmd, _help, _enabled in (
+        ("dev", "install/link a local plugin package into the Encre data directory", None),
+        ("enable", "enable a plugin in the installed ledger", True),
+        ("disable", "disable a plugin in the installed ledger", False),
+    ):
+        p = sub.add_parser(_cmd, help=_help)
+        if _enabled is None:
+            p.add_argument("pkg_dir")
+            p.add_argument("--data-dir", help="Encre data directory (default: ENCRE_DATA_DIR or ~/.dunimd/encre)")
+            p.add_argument("--link", action="store_true", help="symlink instead of copying")
+            p.set_defaults(fn=cmd_dev)
+        else:
+            p.add_argument("name")
+            p.add_argument("--data-dir", help="Encre data directory (default: ENCRE_DATA_DIR or ~/.dunimd/encre)")
+            p.set_defaults(fn=lambda a, enabled=_enabled: cmd_set_enabled(a, enabled))
+
+    p = sub.add_parser("uninstall", help="remove a locally installed plugin")
+    p.add_argument("name")
+    p.add_argument("--data-dir", help="Encre data directory (default: ENCRE_DATA_DIR or ~/.dunimd/encre)")
+    p.set_defaults(fn=cmd_uninstall)
+
+    p = sub.add_parser("status", help="show installed / discovered plugin state")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--data-dir", help="Encre data directory (default: ENCRE_DATA_DIR or ~/.dunimd/encre)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("logs", help="tail the Encre log")
+    p.add_argument("-n", "--lines", type=int, default=80)
+    p.add_argument("--data-dir", help="Encre data directory (default: ENCRE_DATA_DIR or ~/.dunimd/encre)")
+    p.set_defaults(fn=cmd_logs)
 
     p = sub.add_parser("vendor", help="batch-build the official EA packages into a registry-ready staging dir")
     p.add_argument("--src", default="core/ea_tools", help="official package source tree (default: core/ea_tools)")
