@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-"""Shared publish-time rules for the Encre Agent plugin central repository.
+__doc__ = """Shared publish-time rules for the Encre Agent plugin central repository.
 
 Pure functions over already-parsed data (pyproject dict, manifest dict,
 artifact digests) so both the CLI and the registry-repo CI can import this
@@ -139,37 +139,26 @@ def _live_permission_tokens() -> set[str]:
 #: above already rejects them, but naming the offending module explicitly in
 #: the error message makes violations self-explanatory in CLI output.
 FORBIDDEN_INTERNAL_PREFIXES = (
+    "encre.backends",
+    "encre.capabilities",
+    "encre.computer",
+    "encre.config",
+    "encre.dag",
+    "encre.device",
+    "encre.logging_config",
+    "encre.loop",
+    "encre.native_api",
+    "encre.notebook",
+    "encre.scheduler",
+    "encre.search",
+    "encre.session",
+    "encre.ssrf",
+    "encre.sub_agent",
+    "encre.team",
     "encre.tools.base",
-    "encre.tools._encoding",
     "encre.tools.runtime",
     "encre.tools.tool_ui",
-    "encre.backends",
-    "encre.dag",
-    "encre.swarm",
-    "encre.sub_agent",
-    "encre.task",
-    "encre.notebook",
-    "encre.search",
-    "encre.ssrf",
-    "encre.native",
-    "encre.logging_config",
     "encre.utils",
-    "encre.session",
-    "encre.loop",
-    "encre.contract",
-    "encre.scheduler",
-    "encre.computer",
-    "encre.device",
-    "encre.capabilities",
-    "encre.config",
-    "encre.secure_io",
-    "encre.crypto",
-    "encre.secret_prompt",
-    "encre.setup",
-    "encre.providers",
-    "encre.commands",
-    "encre._subprocess_compat",
-    "encre.gateway",
 )
 
 #: First-line import statements: ``from X import ...`` or ``import X[, Y ...]``.

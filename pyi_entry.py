@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-"""PyInstaller entry point for the standalone ``encre-plugin`` executable.
+__doc__ = """PyInstaller entry point for the standalone ``encre-plugin`` executable.
 
 When ``ea_plugin_cli/__main__.py`` is executed as ``__main__.py`` inside a
 PyInstaller-frozen executable, its relative imports (e.g. ``from .rules

@@ -18,7 +18,9 @@
 # DISCLAIMER: Users must comply with applicable AI regulations.
 # Non-compliance may result in service termination or legal liability.
 
-"""Reference plugin wiring every backend and frontend surface.
+from __future__ import annotations
+
+__doc__ = """Reference plugin wiring every backend and frontend surface.
 
 Copy this file into a real plugin package and trim what you do not need.  It
 imports only from ``encre.pluginapi`` (the frozen SDK) and demonstrates:
@@ -31,7 +33,6 @@ imports only from ``encre.pluginapi`` (the frozen SDK) and demonstrates:
 * lifecycle hooks, persistent state, logging and a per-plugin data directory.
 """
 
-from __future__ import annotations
 
 from typing import Any, ClassVar
 

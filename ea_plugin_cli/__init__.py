@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-"""ea-plugin-cli: the Encre Agent plugin-market unified toolchain.
+__doc__ = """ea-plugin-cli: the Encre Agent plugin-market unified toolchain.
 
 This package provides the ``encre-plugin`` command-line interface that
 authors use to scaffold, build, verify, and publish ``ea-plugin-*``

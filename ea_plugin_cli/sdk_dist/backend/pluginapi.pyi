@@ -54,6 +54,23 @@ class PluginKind(Enum):
     TOOL: str
     CORE: str
 
+class PluginState(Enum):
+    DISCOVERED: str
+    ACTIVATED: str
+    FAILED: str
+    LAZY: str
+    PENDING: str
+
+class _CliGrantDecision:
+    plugin: str
+    program: str
+    grants: dict[str, Any] | None
+    allowed: bool
+    reason: str
+    env: dict[str, str]
+
+def resolve_cli_grants(command: str) -> _CliGrantDecision | None: ...
+
 class ConnectorKind(Enum):
     IM: str
     MCP: str

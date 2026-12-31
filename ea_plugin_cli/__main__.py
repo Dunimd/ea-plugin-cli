@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-"""encre-plugin: the Encre Agent plugin-market unified CLI.
+__doc__ = """encre-plugin: the Encre Agent plugin-market unified CLI.
 
 Commands:
     init <name>        Scaffold an ea-plugin-* package directory

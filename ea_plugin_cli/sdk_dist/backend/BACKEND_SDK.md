@@ -356,10 +356,10 @@ All of these are re-exported at `encre.pluginapi` as well.
 
 | Module | Highlights |
 |---|---|
-| `runtime` | loop/workspace/progress/probe helpers, `_resolve_loop` |
+| `runtime` | loop/workspace/progress/probe helpers, `get_network_policy`, `record_permission_decision` |
 | `tools` | `EncreTool`, `build_tool`, `dumps`, `guard_tool_path`, `get_progress_emitter` |
 | `ui` | `card`, `rows`, `ToolUi`, `ui_dict`, `CARD_*`, `BODY_*`, `RESULT_*` |
-| `process` | `BackgroundShellManager`, `TerminalSessionManager`, `run_oneshot`, `create_subprocess_run`, `spawn_confined(argv, cwd=?, env=?, workspace=?, grants=?)`, `spawn_confined_shell(...)` |
+| `process` | `BackgroundShellManager`, `TerminalSessionManager`, `run_oneshot`, `create_subprocess_run`, `spawn_confined(...)`, `spawn_confined_shell(...)`, `discover_shells`, `default_shell_name`, `default_shell_path`, `resolve_shell`, `shell_available`, `shell_executable`, `shell_launch_argv`, `shell_one_shot_argv`, `list_processes`, `terminate_process_tree` |
 | `encoding` | `decode_bytes`, `encode_text`, `get_windows_acp` |
 | `system` | env/config helpers, `get_data_dir`, `get_log_dir`, `env_*`, `windows_hide_flags` |
 | `device` | hardware/network/display/battery info providers |
@@ -367,7 +367,7 @@ All of these are re-exported at `encre.pluginapi` as well.
 | `media` | audio/image/video/document caching, MIME sniffing, OCR |
 | `memory` | memory layers, consolidation, recall, embeddings |
 | `native_glob` | Rust-backed `glob` / `grep` / SIMD search |
-| `orchestration` | delegation, swarm, task planner, DAG executor; active-session sub-agent SDK entries: `submit_delegation`, `spawn_background_sub_agent`, `list_sub_agents`, `get_sub_agent_depth`, `get_parent_cache_context`, `create_sub_agent_task_divider` |
+| `orchestration` | delegation, team, task planner, DAG executor; active-session sub-agent SDK entries: `submit_delegation`, `spawn_background_sub_agent`, `list_sub_agents`, `get_sub_agent_depth`, `get_parent_cache_context`, `create_sub_agent_task_divider` |
 | `plugin_manage` | agent/skill specs, package install/uninstall |
 | `gateway` | `BasePlatformAdapter`, `SendResult`, `MessageEvent`, `PlatformRegistry`, `Platform`, `PlatformConfig`, pairing, Slack/WhatsApp helpers; unified connector push: `list_connectors`, `deliver_to_connectors` |
 
