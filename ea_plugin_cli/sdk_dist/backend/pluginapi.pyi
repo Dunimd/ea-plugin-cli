@@ -71,6 +71,25 @@ class _CliGrantDecision:
 
 def resolve_cli_grants(command: str) -> _CliGrantDecision | None: ...
 
+class CliReadiness:
+    plugin: str
+    display_name: str
+    required_bins: list[str]
+    installed_bins: list[str]
+    missing_bins: list[str]
+    installable_bins: list[str]
+    auth_declared: bool
+    authenticated: bool | None
+    auth_status: dict[str, Any]
+    stage: str
+    ready: bool
+    message: str
+    install_errors: list[str]
+    def public_payload(self) -> dict[str, Any]: ...
+
+async def ensure_cli_ready_for_plugin(plugin_name: str, **kwargs: Any) -> CliReadiness | None: ...
+async def ensure_cli_ready_for_skill(skill_name: str, **kwargs: Any) -> CliReadiness | None: ...
+
 class ConnectorKind(Enum):
     IM: str
     MCP: str
@@ -387,6 +406,7 @@ class PluginContext:
     ui_contributions: _UIContributionsApi
     gateway_adapters: _GatewayAdaptersApi
     memory_stores: _MemoryStoresApi
+    watch_providers: _WatchProvidersApi
     ws_handlers: _WSHandlersApi
     http_routes: _HTTPRoutesApi
     lifecycle: _LifecycleApi
@@ -420,12 +440,16 @@ class _FsApi:
 
     FsDenied: type[Exception]
     def atomic_write(self, path: str | PathLike, data: bytes, *, root: str | PathLike | None = ..., mkdirs: bool = ..., mode: int | None = ...) -> str: ...
+    def compute_diff(self, before: str, after: str) -> str: ...
     def confine(self, path: str | PathLike, *, root: str | PathLike | None = ..., roots: Iterable[str | PathLike] | None = ...) -> str: ...
     def copy_file(self, src: str | PathLike, dst: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
     def copy_tree(self, src: str | PathLike, dst: str | PathLike, *, dirs_exist_ok: bool = ..., ignore = ..., symlinks: bool = ..., ignore_dangling_symlinks: bool = ..., root: str | PathLike | None = ...) -> str: ...
     def ensure_private_dir(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> str: ...
     def exists(self, path: str | PathLike) -> bool: ...
     def file_lock(self, path: str | PathLike, *, timeout_seconds: float = ...) -> Iterator[None]: ...
+    def file_size(self, path: str | PathLike) -> int: ...
+    def is_dir(self, path: str | PathLike) -> bool: ...
+    def is_file(self, path: str | PathLike) -> bool: ...
     def is_writable(self, path: str | PathLike, *, root: str | PathLike | None = ...) -> bool: ...
     def iter_bytes(self, path: str | PathLike, *, chunk_size: int = ...) -> Iterator[bytes]: ...
     def list_dir(self, path: str | PathLike) -> list[str]: ...
@@ -452,6 +476,30 @@ fs: _FsApi
 
 #: ``from encre.pluginapi import triggers`` — trigger registry / subscriptions.
 triggers: Any
+
+#: ``from encre.pluginapi import watch`` — watch provider contracts.
+watch: Any
+
+class WatchObservation:
+    """One observation returned by a watch provider's ``poll``."""
+    fingerprint: str
+    summary: str
+    state: dict[str, Any]
+    def __init__(self, fingerprint: str, summary: str = ..., state: dict[str, Any] = ...) -> None: ...
+
+class WatchProvider:
+    """Base contract for a plugin-contributed watch source."""
+    kind: str
+    label: str
+    description: str
+    target_label: str
+    params_schema: dict[str, Any]
+    def validate(self, target: str, params: dict[str, Any]) -> None: ...
+    async def poll(self, *, target: str, params: dict[str, Any], state: dict[str, Any]) -> WatchObservation: ...
+
+class _WatchProvidersApi:
+    """``context.watch_providers`` — register watch providers (declares ``watch:register``)."""
+    def register(self, provider: WatchProvider) -> Callable[[], None]: ...
 
 class EncrePlugin:
     """Plugin base class.  Override the hooks you need."""
@@ -621,6 +669,7 @@ git_policy: Any
 plugin_manage: Any
 gateway: Any
 ssh: Any
+storage: Any
 skills: Any
 
 class EncreTool:
@@ -653,6 +702,7 @@ def create_transport(
     mode: str | None = ...,
 ) -> PluginTransport: ...
 def load_gateway_config() -> Any: ...
+def call_host_hook(name: str, *args: Any, **kwargs: Any) -> Any: ...
 def build_tool(
     *,
     name: str,
